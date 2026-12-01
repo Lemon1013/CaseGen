@@ -29,6 +29,7 @@ from app.services.pipeline.common import (
     _resolve_model,
     _resolve_prompt_by_type,
     _resolve_review_model,
+    _resolve_chat_fn,
     _set_status,
     _utcnow,
     invoke_chat,
@@ -84,14 +85,14 @@ def _build_review_messages(
             f"score={citation.score}{meta_suffix}\n{excerpt}"
         )
     user_parts = [
-        "# 需求",
+        "# 需求 [REQ]",
         f"标题：{requirement.title}",
         f"描述：{requirement.description}",
     ]
     if tags:
         user_parts.append(f"关注标签：{', '.join(tags)}")
     user_parts.append("")
-    user_parts.append("# 引用证据（外部知识 [E#] / Wiki [n] / 原文 [S#]，标签与生成阶段一致）")
+    user_parts.append("# 引用证据（外部知识 [E#]，标签与生成阶段一致）")
     user_parts.append("\n\n".join(cite_lines) if cite_lines else "（无引用）")
     user_parts.append("")
     user_parts.append(f"# 用例草稿 v{draft.version}")
@@ -153,12 +154,21 @@ def run_review(
     try:
         if task.status in ("generated", "failed", "reviewed"):
             _set_status(task, "reviewing")
+            task.error_message = None
             session.add(task)
             append_event(session, task.id, "review", "开始评审用例")
             session.commit()
             session.refresh(task)
         elif task.status != "reviewing":
             raise InvalidTransition(f"Cannot start review from status {task.status!r}")
+
+        executor = config.REVIEW_EXECUTOR
+        if executor not in {"llm", "dsh"}:
+            raise ValueError("REVIEW_EXECUTOR 必须是 llm 或 dsh")
+        if executor == "dsh" and _resolve_chat_fn(chat_fn, stage="review") is None:
+            from app.services.review_agent import run_agent_review
+
+            return run_agent_review(session, task_id)
 
         review_prompt = _resolve_prompt_by_type(session, "review")
         model = _resolve_review_model(session, task)
@@ -238,6 +248,7 @@ def run_optimize_prompt(
     try:
         if task.status in ("reviewed", "failed"):
             _set_status(task, "optimizing")
+            task.error_message = None
             session.add(task)
             append_event(session, task.id, "optimize", "开始优化 generate 提示词")
             session.commit()
@@ -364,6 +375,7 @@ def run_regenerate(
     try:
         if task.status in ("generated", "reviewed", "failed"):
             _set_status(task, "regenerating")
+            task.error_message = None
             session.add(task)
             append_event(session, task.id, "regenerate", "开始重新生成")
             session.commit()

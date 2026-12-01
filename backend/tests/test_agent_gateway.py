@@ -173,6 +173,19 @@ def test_create_session_omits_agent_preset_when_empty(tmp_app_data):
     assert "agentPreset" not in captured["body"]
 
 
+def test_create_session_preserves_optional_reasoning_effort(tmp_app_data):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content or b"{}")
+        return httpx.Response(200, json={"ok": True, "data": {"sessionId": "s"}})
+
+    agent_gateway.gateway.create_session(workspace_id="ws-1", model="test/model",
+        reasoning_effort="high", transport=_transport(handler))
+    assert captured["body"]["reasoningEffort"] == "high"
+    agent_gateway.gateway.create_session(workspace_id="ws-1", transport=_transport(handler))
+    assert "reasoningEffort" not in captured["body"]
+
 # ---------------------------------------------------------------------------
 # Workspace path guard
 # ---------------------------------------------------------------------------

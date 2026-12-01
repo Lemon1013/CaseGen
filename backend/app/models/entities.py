@@ -579,6 +579,80 @@ class ReviewResult(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow)
 
 
+class TaskReviewRun(SQLModel, table=True):
+    """Durable ownership and provenance for one DSH review attempt."""
+
+    __tablename__ = "task_review_runs"
+
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex, primary_key=True)
+    task_id: int = Field(foreign_key="generation_tasks.id", index=True)
+    task_created_at: datetime
+    executor: str = "dsh"
+    draft_id: int
+    draft_version: int
+    draft_hash: str = ""
+    input_hash: str = ""
+    source_hash: str = ""
+    snapshot_dir: str = ""
+    bindings_json: str = "{}"
+    config_json: str = "{}"
+    transport_json: str = "{}"
+    stats_json: str = "{}"
+    dsh_workspace_id: Optional[str] = None
+    dsh_session_id: Optional[str] = None
+    workspace_dir: str = ""
+    prompt_started: bool = False
+    status: str = Field(default="preparing", index=True)
+    error_category: Optional[str] = None
+    review_result_id: Optional[int] = Field(default=None, unique=True)
+    created_at: datetime = Field(default_factory=_utcnow)
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+    __table_args__ = (
+        Index(
+            "uq_task_review_run_active", "task_id", unique=True,
+            sqlite_where=text("status IN ('preparing', 'uploading', 'running')"),
+        ),
+    )
+
+
+class TaskRetrievalRun(SQLModel, table=True):
+    """Durable ownership and provenance for one DSH knowledge retrieval attempt."""
+
+    __tablename__ = "task_retrieval_runs"
+
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex, primary_key=True)
+    task_id: int = Field(foreign_key="generation_tasks.id", index=True)
+    task_created_at: datetime
+    executor: str = "dsh"
+    query: str = ""
+    allowed_sources_json: str = "[]"
+    config_json: str = "{}"
+    ledger_json: str = "{}"
+    result_json: str = "{}"
+    stats_json: str = "{}"
+    dsh_workspace_id: Optional[str] = None
+    dsh_session_id: Optional[str] = None
+    workspace_dir: str = ""
+    prompt_started: bool = False
+    status: str = Field(default="preparing", index=True)
+    error_category: Optional[str] = None
+    checkpoint_id: Optional[int] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=_utcnow)
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+    __table_args__ = (
+        Index(
+            "uq_task_retrieval_run_active",
+            "task_id",
+            unique=True,
+            sqlite_where=text("status IN ('preparing', 'running')"),
+        ),
+    )
+
+
 class PromptRevision(SQLModel, table=True):
     __tablename__ = "prompt_revisions"
 

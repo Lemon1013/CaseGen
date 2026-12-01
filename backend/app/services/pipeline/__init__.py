@@ -33,6 +33,7 @@ from app.services.pipeline.context import (
 from app.services.pipeline.generation import run_point_by_point_generation
 from app.services.pipeline.orchestrator import finalize_task, run_generate
 from app.services.pipeline.retrieval import (
+    DshAgentRetrievalStrategy,
     ExternalKnowledgeRetrievalStrategy,
     RetrievalStrategy,
     get_retrieval_strategy,
@@ -52,6 +53,7 @@ from app.services.pipeline.test_points import run_generate_test_points
 
 __all__ = [
     "ChatFn",
+    "DshAgentRetrievalStrategy",
     "ExternalKnowledgeRetrievalStrategy",
     "LLMError",
     "RetrievalStrategy",

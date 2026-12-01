@@ -36,6 +36,8 @@ from app.services.task_pipeline import (
     run_review,
 )
 from app.services.task_state import transition
+from app.services.retrieval_agent import cancel_retrieval_sessions, interrupt_pending_retrieval
+from app.services.review_agent import interrupt_pending_review, cancel_review_sessions
 from app.services.task_stream import task_stream
 
 logger = logging.getLogger(__name__)
@@ -410,6 +412,8 @@ def recover_generation_jobs() -> list[int]:
     - ``reviewing``: reschedule ``job_review`` if a draft exists, otherwise fail safely
     - ``optimizing``: reschedule ``job_optimize_prompt`` if a review exists, otherwise revert to ``reviewed``
     """
+    review_cancel_ids: list[str] = []
+    retrieval_cancel_ids: list[str] = []
     with Session(get_engine()) as session:
         checkpoint_tasks = session.exec(
             select(GenerationTask)
@@ -508,6 +512,10 @@ def recover_generation_jobs() -> list[int]:
             if live_snap is not None and live_snap.get("terminal") is None:
                 continue
             if task.status == "retrieving":
+                handled, session_ids = interrupt_pending_retrieval(session, task)
+                retrieval_cancel_ids.extend(session_ids)
+                if handled:
+                    continue
                 append_event(
                     session,
                     task_id,
@@ -524,6 +532,10 @@ def recover_generation_jobs() -> list[int]:
                 )
                 regenerating_ids.append(task_id)
             elif task.status == "reviewing":
+                handled, session_ids = interrupt_pending_review(session, task)
+                review_cancel_ids.extend(session_ids)
+                if handled:
+                    continue
                 has_draft = (
                     session.exec(
                         select(CaseDraft.id).where(CaseDraft.task_id == task_id)
@@ -579,6 +591,13 @@ def recover_generation_jobs() -> list[int]:
         session.commit()
 
     ids: list[int] = []
+    if review_cancel_ids:
+        threading.Thread(target=cancel_review_sessions, args=(review_cancel_ids,),
+                         name="review-recovery-cancel", daemon=True).start()
+    if retrieval_cancel_ids:
+        threading.Thread(target=cancel_retrieval_sessions, args=(retrieval_cancel_ids,),
+                         name="retrieval-recovery-cancel", daemon=True).start()
+
     for task_id, checkpoint_id, auto_review, token, kind in claimed_rows:
         status = "generating_test_points" if kind == "retrieval" else "generating"
         task_stream.start(task_id, status=status, message="恢复中断的生成任务")

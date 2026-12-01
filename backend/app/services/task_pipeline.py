@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from app.services.knowledge_providers import search_project_knowledge
 from app.services.pipeline import (
     ChatFn,
+    DshAgentRetrievalStrategy,
     ExternalKnowledgeRetrievalStrategy,
     LLMError,
     RetrievalStrategy,
@@ -66,6 +67,7 @@ _OPTIMIZE_CHAT_FN: Optional[Callable[..., str]] = None
 
 __all__ = [
     "ChatFn",
+    "DshAgentRetrievalStrategy",
     "ExternalKnowledgeRetrievalStrategy",
     "LLMError",
     "RetrievalStrategy",

@@ -48,6 +48,7 @@ const livePreviewText = ref('')
 const liveStageMessage = ref('')
 const liveStageStatus = ref('')
 const liveStreamError = ref('')
+const dismissedErrorKey = ref('')
 
 let pollTimer: number | null = null
 let liveStreamTaskId: number | null = null
@@ -434,17 +435,41 @@ const showLivePreview = computed(() =>
     || liveStream.reconnecting.value,
   ),
 )
+const activeErrorMessage = computed(() => task.value?.error_message || liveStreamError.value || '')
+const activeErrorKey = computed(() => {
+  if (!activeErrorMessage.value) return ''
+  return `${task.value?.id ?? taskId.value}|${task.value?.updated_at ?? ''}|${activeErrorMessage.value}`
+})
+const showErrorAlert = computed(() =>
+  Boolean(activeErrorMessage.value && activeErrorKey.value !== dismissedErrorKey.value),
+)
+
+function dismissErrorAlert() {
+  dismissedErrorKey.value = activeErrorKey.value
+  if (liveStreamError.value) {
+    liveStreamError.value = ''
+  }
+}
+
+watch(activeErrorMessage, (value) => {
+  if (!value) dismissedErrorKey.value = ''
+})
 
 function syncLiveStream() {
   if (isUnmounted) return
   if (!isLiveGeneration.value) {
     if (task.value?.status === 'failed') {
       livePreviewText.value = ''
-      liveStreamError.value = task.value?.error_message || liveStreamError.value
-    } else if (task.value && !shouldPollTaskStatus(task.value.status)) {
+      if (task.value.error_message) {
+        liveStreamError.value = ''
+      }
+    } else if (task.value) {
       livePreviewText.value = ''
       liveStageMessage.value = ''
       liveStageStatus.value = ''
+      if (!streamAuthFailed) {
+        liveStreamError.value = ''
+      }
     }
     liveStream.close('manual')
     liveStreamTaskId = null
@@ -491,6 +516,7 @@ watch(taskId, () => {
   liveStageMessage.value = ''
   liveStageStatus.value = ''
   liveStreamError.value = ''
+  dismissedErrorKey.value = ''
   resetDialogState()
   task.value = null
   drafts.value = []
@@ -571,12 +597,13 @@ onUnmounted(() => {
     />
 
     <el-alert
-      v-if="task?.error_message || liveStreamError"
+      v-if="showErrorAlert"
       type="error"
       show-icon
-      :closable="false"
-      :title="task?.error_message || liveStreamError"
+      closable
+      :title="activeErrorMessage"
       style="margin-bottom: 16px"
+      @close="dismissErrorAlert"
     />
 
     <div class="actions action-bar" v-if="task">
@@ -607,7 +634,7 @@ onUnmounted(() => {
       </template>
 
       <el-button v-if="pendingRevisions.length" type="warning" :loading="acting" @click="openApplyDialog()">
-        查看并应用 Prompt（{{ pendingRevisions.length }}）
+        查看新版 Prompt（{{ pendingRevisions.length }}）
       </el-button>
     </div>
 

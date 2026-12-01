@@ -44,13 +44,13 @@ def mock_wiki_base_url():
 
 
 def test_health_endpoint(mock_wiki_base_url):
-    resp = httpx.get(f"{mock_wiki_base_url}/health", timeout=5.0)
+    resp = httpx.get(f"{mock_wiki_base_url}/health", timeout=5.0, trust_env=False)
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok"}
 
 
 def test_projects_endpoint_contract(mock_wiki_base_url):
-    resp = httpx.get(f"{mock_wiki_base_url}/api/projects/", timeout=5.0)
+    resp = httpx.get(f"{mock_wiki_base_url}/api/projects/", timeout=5.0, trust_env=False)
     assert resp.status_code == 200
     data = resp.json()
     assert isinstance(data, dict)

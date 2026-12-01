@@ -399,7 +399,9 @@ def test_bundled_prompts_keep_required_output_contracts(tmp_app_data):
     items = TestClient(create_app()).get("/api/prompts").json()
     active = {p["type"]: p["content"] for p in items if p["is_active"]}
 
-    assert all(token in active["generate"] for token in ("[S#]", "待确认", "只输出 Markdown"))
+    assert all(token in active["generate"] for token in ("[E#]", "待确认", "只输出 Markdown"))
+    assert "[S#]" not in active["generate"]
+    assert "[S#]" not in active["test_points"]
     assert all(token in active["review"] for token in ('"score"', '"verdict"', '"ready_for_final"'))
     assert "本次需求中的专属" in active["optimize"]
     assert all(

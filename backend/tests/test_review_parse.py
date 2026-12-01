@@ -74,3 +74,14 @@ def test_serious_issue_blocks_ready_for_final():
         '"ready_for_final": true}'
     )
     assert data["ready_for_final"] is False
+
+
+def test_serious_issue_with_spaces_or_fullwidth_brackets_blocks_ready_for_final():
+    for issue in (" [严重] 前导空格", "[ 严重 ] 括号空格", "【严重】 全角括号"):
+        data = parse_review_payload(
+            '{"score": 95, "verdict": "pass", '
+            f'"issues": ["{issue}"], '
+            '"missing_scenarios": [], "prompt_improvement_hints": [], '
+            '"ready_for_final": true}'
+        )
+        assert data["ready_for_final"] is False

@@ -126,6 +126,7 @@ def run_point_by_point_generation(
             pt,
             fallback_citation_ids=confirmed_citation_ids,
         )
+        sibling_points = [p for p in confirmed_points if p.stable_key != pt.stable_key]
         pt_messages = _build_point_generate_messages(
             system_prompt,
             requirement,
@@ -135,6 +136,7 @@ def run_point_by_point_generation(
             granularity=granularity,
             citations_text=pt_citations,
             reference_cases_text=reference_cases_text,
+            other_points=sibling_points,
         )
         _append_supplemental_context(pt_messages, supplemental_text)
 
@@ -179,6 +181,7 @@ def run_point_by_point_generation(
                 granularity=granularity,
                 citations_text=lean_citations,
                 reference_cases_text="",
+                other_points=sibling_points,
             )
             _append_supplemental_context(
                 lean_messages,

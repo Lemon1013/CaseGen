@@ -291,6 +291,54 @@ def _context_header(citation: Mapping[str, Any]) -> str:
     return " ".join(parts) + "\n"
 
 
+def _max_min_group_caps(
+    citations: list[dict[str, Any]],
+    hits: list[dict[str, Any]],
+    *,
+    budget: int,
+    item_cap: int,
+) -> dict[str, int]:
+    """Compute per-document caps with max-min fairness so no surplus is stranded.
+
+    Small documents keep their full needed characters while any unused share
+    flows to multi-section documents instead of being truncated at a fixed
+    single-item limit.
+    """
+    if budget <= 0 or not citations:
+        return {}
+    demands: dict[str, int] = {}
+    for citation, hit in zip(citations, hits):
+        group = str(citation.get("_context_group") or "")
+        need = min(max(0, item_cap), len(hit.get("_context_content") or ""))
+        demands[group] = demands.get(group, 0) + need
+    if not demands:
+        return {}
+
+    allocations = {group: 0 for group in demands}
+    remaining = max(0, int(budget))
+    unfinished = [group for group, need in demands.items() if need > 0]
+    while remaining > 0 and unfinished:
+        share = remaining // len(unfinished)
+        if share == 0:
+            for group in unfinished:
+                if remaining <= 0:
+                    break
+                if allocations[group] < demands[group]:
+                    allocations[group] += 1
+                    remaining -= 1
+            break
+        next_unfinished: list[str] = []
+        for group in unfinished:
+            room = demands[group] - allocations[group]
+            grant = min(room, share)
+            allocations[group] += grant
+            remaining -= grant
+            if allocations[group] < demands[group]:
+                next_unfinished.append(group)
+        unfinished = next_unfinished
+    return allocations
+
+
 def _fair_render_context_group(
     citations: list[dict[str, Any]],
     hits: list[dict[str, Any]],
@@ -298,6 +346,7 @@ def _fair_render_context_group(
     budget: int,
     item_cap: int,
     group_cap: int | None,
+    group_caps: Mapping[str, int] | None = None,
     query: str,
 ) -> str:
     """Render a group with equal initial shares and bounded redistribution."""
@@ -325,12 +374,19 @@ def _fair_render_context_group(
     limits = [min(max(0, item_cap), len(contents[i])) for i in selected]
     allocations = [0 for _ in selected]
     group_used: dict[str, int] = {}
+
+    def _cap_for_group(group: str) -> int | None:
+        if group_caps is not None:
+            return group_caps.get(group, 0)
+        return group_cap
+
     share = body_budget // len(selected) if selected else 0
     for offset, index in enumerate(selected):
         group = str(citations[index].get("_context_group") or "")
         allowed = limits[offset]
-        if group_cap is not None:
-            allowed = min(allowed, max(0, group_cap - group_used.get(group, 0)))
+        effective_cap = _cap_for_group(group)
+        if effective_cap is not None:
+            allowed = min(allowed, max(0, effective_cap - group_used.get(group, 0)))
         allocations[offset] = min(allowed, share)
         group_used[group] = group_used.get(group, 0) + allocations[offset]
 
@@ -340,8 +396,9 @@ def _fair_render_context_group(
         for offset, index in enumerate(selected):
             group = str(citations[index].get("_context_group") or "")
             allowed = limits[offset] - allocations[offset]
-            if group_cap is not None:
-                allowed = min(allowed, max(0, group_cap - group_used.get(group, 0)))
+            effective_cap = _cap_for_group(group)
+            if effective_cap is not None:
+                allowed = min(allowed, max(0, effective_cap - group_used.get(group, 0)))
             if allowed <= 0:
                 continue
             step = min(allowed, remaining)
@@ -412,6 +469,7 @@ def assemble_task_context(
     max_source_item_chars: int = _DEFAULT_SOURCE_ITEM_CHARS,
     max_external_item_chars: int = _DEFAULT_SOURCE_ITEM_CHARS,
     max_source_document_chars: int | None = None,
+    max_external_document_chars: int | None = None,
     include_explain: bool = False,
 ) -> dict[str, Any]:
     """Assemble fair Wiki/source/external context plus traceable citations."""
@@ -620,13 +678,36 @@ def assemble_task_context(
         group_cap=source_group_cap,
         query=query,
     )
+    external_item_cap = max(0, int(max_external_item_chars))
+    if max_external_document_chars is not None:
+        external_group_cap: int | None = max(0, int(max_external_document_chars))
+        external_group_caps: dict[str, int] | None = None
+        explained_external_doc_cap = int(external_group_cap)
+    elif has_external:
+        ext_headers = [_context_header(citation) for citation in external_citations]
+        ext_header_cost = sum(len(h) for h in ext_headers) + 2 * max(0, len(ext_headers) - 1)
+        ext_body_budget = max(0, external_budget - min(external_budget, ext_header_cost))
+        external_group_caps = _max_min_group_caps(
+            external_citations,
+            external,
+            budget=ext_body_budget,
+            item_cap=external_item_cap,
+        )
+        external_group_cap = None
+        explained_external_doc_cap = max(external_group_caps.values(), default=0)
+    else:
+        external_group_cap = 0
+        external_group_caps = None
+        explained_external_doc_cap = 0
+
     external_context = (
         _fair_render_context_group(
             external_citations,
             external,
             budget=external_budget,
-            item_cap=max(0, int(max_external_item_chars)),
-            group_cap=max(0, int(max_external_item_chars)),
+            item_cap=external_item_cap,
+            group_cap=external_group_cap,
+            group_caps=external_group_caps,
             query=query,
         )
         if has_external
@@ -701,6 +782,7 @@ def assemble_task_context(
                 "source": int(max_source_item_chars),
                 "external": int(max_external_item_chars),
                 "source_document": int(source_group_cap),
+                "external_document": int(explained_external_doc_cap),
             },
         }
     return result
@@ -904,6 +986,7 @@ def _build_point_generate_messages(
     granularity: str = "standard",
     citations_text: str = "",
     reference_cases_text: str = "",
+    other_points: list[TestPoint] | None = None,
 ) -> list[dict[str, str]]:
     """Build focused prompt messages for a single test point in the point-by-point pipeline."""
     tags = _focus_tags(requirement)
@@ -923,6 +1006,16 @@ def _build_point_generate_messages(
     if tags:
         user_parts.append(f"关注标签：{', '.join(tags)}")
 
+    sibling_lines = [
+        f"- {p.title}"
+        for p in (other_points or [])
+        if getattr(p, "stable_key", None) != point.stable_key and str(getattr(p, "title", "") or "").strip()
+    ]
+    if sibling_lines:
+        user_parts.append("")
+        user_parts.append("# 本任务其他测试点（禁止越界重复覆盖）")
+        user_parts.extend(sibling_lines)
+
     if citations_text.strip():
         user_parts.append("")
         user_parts.append("# 绑定的业务规则与引用证据")
@@ -930,12 +1023,12 @@ def _build_point_generate_messages(
 
     granularity_rules = {
         "compact": "生成粒度为【精简/compact】：本测试点仅需生成 1 条核心测试场景（聚焦核心主流程或最关键阻断）。",
-        "standard": "生成粒度为【标准/standard】：本测试点请生成 2~3 条测试场景（覆盖正向主流程、关键边界条件或典型异常场景）。",
-        "detailed": "生成粒度为【详细/detailed】：本测试点请生成 3~5 条充分详尽的测试场景（全面覆盖正向路径、边界条件、异常分支、逆向流程及状态冲突等）。",
+        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（通常 2~3 条；不要为凑数跨出本测试点范围或重复其他测试点）。",
+        "detailed": "生成粒度为【详细/detailed】：按本测试点实际独立规则分支生成 2~5 条测试场景（充分覆盖正向、边界、异常与状态冲突，但不越界重复其他测试点）。",
     }
     granularity_instruction = granularity_rules.get(
         granularity,
-        "生成粒度为【标准/standard】：本测试点请生成 2~3 条测试场景（覆盖正向主流程与关键异常场景）。",
+        "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（不要为凑数跨出本测试点范围）。",
     )
 
     pt_num_part = re.sub(r"^TP-?", "", point.stable_key, flags=re.IGNORECASE) or f"{point_index:03d}"
@@ -944,9 +1037,10 @@ def _build_point_generate_messages(
     user_parts.append(
         f"【场景数量规范】：{granularity_instruction}\n"
         f"请仅针对上述测试点【{point.stable_key} · {point.title}】生成对应的测试场景 Markdown。\n"
+        "【职责边界与防重复】：若上方列出了“本任务其他测试点”，严禁为了凑场景数量而越界覆盖其他测试点已承担的规则（如禁撤时段、未确认撤单、重复撤单等独立测试点）；若本测试点本身属于待确认/规则缺口类问题，或证据仅写明“按交易所业务规则/产品配置执行”，仅生成 1 条聚焦规则缺口的场景，预期只描述已有事实并标明待规则/配置明确后确认，严禁推定默认生效/不生效或编造系统记录待确认日志。\n"
         f"【全局唯一编号要求】：为避免不同测试点之间产生重复编号冲突，本测试点下的场景必须统一采用 `## TC-{pt_num_part}-01`、`## TC-{pt_num_part}-02` ... 编号格式（如 `## TC-{pt_num_part}-01 场景标题`）。严禁所有测试点都从 TC-001 重新编号！\n"
-        "【不涉及具体测试数据边界】：必须保留规则本身规定的时段（如 `9:15-9:25`）、阈值、比较符号（`>= / <`）和状态流转；严禁编造具体测试实例数据（账号、证券代码、具体申报价格/数量值、PBU 编号）或字段级/报文级断言。\n"
-        "【证据引证红线】：严格只能引用本提示词上方【绑定的业务规则与引用证据】中明确列出的任务级引文编号（如 `[E1]`、`[E2]`、`[S1]`、`[1]`、`[REQ]`），严禁重新从 `[E1]` 编号或虚构任何不存在的编号，正文中严禁保留未实例化的占位符 `[E#]` / `[S#]`；引用法规细则时必须精准定位至最具体的最小执行条款。\n"
+        "【不涉及具体测试数据边界】：必须保留规则本身规定的时段（如 `9:15-9:25`）、阈值、比较符号（`>= / <`）和状态流转；严禁编造具体测试实例数据（账号、证券代码、具体申报价格/数量值、PBU 编号）或字段级/报文级断言；时段区间必须严格按证据排除禁撤阶段，触发与预期必须符合时间先后顺序。\n"
+        "【证据引证红线】：严格只能引用本提示词上方【绑定的业务规则与引用证据】中明确列出的任务级引文编号（如 `[E1]`、`[E2]`、`[REQ]`），优先填写外部知识编号 `[E#]`，严禁重新从 `[E1]` 编号或虚构任何不存在的编号，正文中严禁保留未实例化的占位符 `[E#]`；引用法规细则时必须精准定位至最具体的最小执行条款。\n"
         "【预期业务结果可判定与严禁占位符】：预期业务结果必须给出可判定的业务变化（申报接收/拒绝/撤单结果、撮合进入时机、资金/持仓可用与冻结变化等），【严禁输出任何 `<...>` 尖括号模板占位符】；若证据存在冲突或规则缺口，请统一沉淀到“### 待确认项”中。\n"
         "【授权性规则分层设计】：若引用的规则包含“本所可以”、“有权采取”等授权性规则，必须按“监控识别预警 ➔ 待组织/人工处置指令 ➔ 接收正式决定 ➔ 系统执行处置”分层设计，不得断言为系统必然全自动执行。\n"
         "【一例一目标】：单条场景只验证一个核心规则或独立处置措施，避免把“取消交易”与“暂缓交收”用“或”合并验证。\n"
@@ -954,7 +1048,7 @@ def _build_point_generate_messages(
         f"- 优先级：{point.priority}\n"
         f"- 类型：{point.dimension}\n"
         f"- 关联测试点：{point.stable_key}\n"
-        "- 规则引用：[E1], [E2]（仅填上方实际存在的任务级编号）\n"
+        "- 规则引用：[E1], [E2]（优先填上方实际存在的外部知识编号；仅当规则源自需求本身时补充 [REQ]）\n"
         f"- 验证目标：{point.verification_goal}\n"
         "场景主体必须包含以下轻量核心小节（不要输出“测试数据”和“测试步骤”小节）：\n"
         "### 前置状态\n"

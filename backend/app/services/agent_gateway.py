@@ -1,8 +1,8 @@
-"""DSH session-plane gateway (line A: agent chat).
+"""DSH session-plane gateway shared by chat and pipeline review.
 
 Single responsibility: speak HTTP to the local DSH web-service plugin and hand
 back sanitized, filtered events.  Nothing here touches the database, the SSE
-broker, or the browser contract; ``app.api.agent_chat`` owns those.
+broker, or the browser contract; caller services own those.
 
 Design references:
 
@@ -34,6 +34,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -502,6 +503,7 @@ def _iter_prompt_events(
     session_id: str,
     should_stop: Optional[Any] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    on_tool_event: Optional[Any] = None,
 ) -> Iterator[AgentEvent]:
     """Filter raw DSH frames into sanitized downstream AgentEvents.
 
@@ -576,8 +578,23 @@ def _iter_prompt_events(
             stats.tool_call_frames += 1
             payload = _safe_json(data)
             tool_name = ""
+            raw_name = ""
+            tool_id = ""
+            tool_args: Any = None
             if isinstance(payload, Mapping):
-                tool_name = str(payload.get("name") or "").strip().lower()
+                raw_name = str(payload.get("name") or "").strip()
+                tool_name = raw_name.lower()
+                tool_id = str(payload.get("id") or payload.get("callId") or "").strip()
+                tool_args = payload.get("arguments")
+            if on_tool_event is not None:
+                on_tool_event(
+                    {
+                        "kind": "tool_call",
+                        "id": tool_id,
+                        "name": raw_name,
+                        "arguments": tool_args,
+                    }
+                )
             # Every tool call is a turn boundary, even for names outside the
             # whitelist (run_code, skill, session_search, ...).  The runner
             # uses it to fold preceding commentary into the thinking process;
@@ -587,6 +604,28 @@ def _iter_prompt_events(
             continue
         if event == "tool_result":
             stats.tool_result_frames += 1
+            if on_tool_event is not None:
+                payload = _safe_json(data)
+                if isinstance(payload, Mapping):
+                    on_tool_event(
+                        {
+                            "kind": "tool_result",
+                            "id": str(payload.get("id") or payload.get("toolCallId") or "").strip(),
+                            "name": str(payload.get("name") or "").strip(),
+                            "result": payload.get("result"),
+                            "is_error": bool(payload.get("isError") or payload.get("is_error")),
+                        }
+                    )
+                else:
+                    on_tool_event(
+                        {
+                            "kind": "tool_result",
+                            "id": "",
+                            "name": "",
+                            "result": payload,
+                            "is_error": False,
+                        }
+                    )
             continue
         if event == "usage":
             stats.usage_frames += 1
@@ -662,11 +701,29 @@ def _stream_headers() -> dict[str, str]:
     return headers
 
 
+_REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("dsh_request_deadline", default=None)
+
+
+@contextmanager
+def request_deadline(deadline: float):
+    """Bound calls in this worker without changing chat workers' timeouts."""
+    token = _REQUEST_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _REQUEST_DEADLINE.reset(token)
+
+
 def _request_timeout() -> httpx.Timeout:
     # The first token can take 5-8 minutes while DSH loads a model, so the read
     # timeout must stay far above the LLM defaults.  Connect stays short.
     read = float(getattr(config, "AGENT_FIRST_TOKEN_TIMEOUT_SEC", 600))
-    return httpx.Timeout(connect=10.0, read=max(30.0, read), write=30.0, pool=30.0)
+    deadline = _REQUEST_DEADLINE.get()
+    remaining = max(0.01, deadline - time.monotonic()) if deadline is not None else float("inf")
+    return httpx.Timeout(
+        connect=min(10.0, remaining), read=min(max(30.0, read), remaining),
+        write=min(30.0, remaining), pool=min(30.0, remaining),
+    )
 
 
 def _url(path: str) -> str:
@@ -874,6 +931,8 @@ class DshAgentGateway:
         path: str,
         *,
         json_body: Optional[Mapping[str, Any]] = None,
+        content: bytes | None = None,
+        params: Optional[Mapping[str, str]] = None,
         timeout: Optional[httpx.Timeout] = None,
         headers: Optional[Mapping[str, str]] = None,
         transport: Optional[httpx.BaseTransport] = None,
@@ -889,6 +948,8 @@ class DshAgentGateway:
                     method,
                     url,
                     json=dict(json_body) if json_body is not None else None,
+                    content=content,
+                    params=params,
                     headers=dict(headers or _auth_headers()),
                 )
         except httpx.TimeoutException:
@@ -923,6 +984,38 @@ class DshAgentGateway:
         _index_models(data)
         return data
 
+    def list_presets(self, *, transport: Optional[httpx.BaseTransport] = None) -> Any:
+        return self._request("GET", "/presets", transport=transport)
+
+    def get_session(self, session_id: str, *, transport: Optional[httpx.BaseTransport] = None) -> Any:
+        return self._request("GET", "/sessions/" + quote(session_id, safe=""), transport=transport)
+
+    def upload_file(
+        self, session_id: str, filename: str, content: bytes,
+        *, transport: Optional[httpx.BaseTransport] = None,
+    ) -> str:
+        """Upload one generated material and return the actual DSH path.
+
+        DSH may rename a duplicate. Never reconstruct a remote filename.
+        """
+        if not filename or any(c in filename for c in ("/", "\\", "\r", "\n")) or filename in {".", ".."}:
+            raise AgentGatewayError(_category_message("configuration"), category="configuration")
+        if len(content) > config.MAX_UPLOAD_BYTES:
+            raise AgentGatewayError(_category_message("configuration"), category="configuration")
+        data = self._request(
+            "POST", "/sessions/" + quote(session_id, safe="") + "/files",
+            content=content, params={"filename": filename},
+            headers={**_auth_headers(), "Content-Type": "application/octet-stream"},
+            transport=transport,
+        )
+        files = data.get("files") if isinstance(data, Mapping) else None
+        if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], Mapping):
+            raise AgentGatewayError(_category_message("bad_response"), category="bad_response")
+        path = files[0].get("path")
+        if not isinstance(path, str) or not path.strip() or any(c in path for c in ("\r", "\n", "\0")):
+            raise AgentGatewayError(_category_message("bad_response"), category="bad_response")
+        return path
+
     def create_workspace(
         self,
         path: str,
@@ -950,9 +1043,10 @@ class DshAgentGateway:
         title: str = "",
         model: Optional[str] = None,
         agent_preset: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> str:
-        """POST /sessions {workspaceId, title, provider?, model?} -> session id."""
+        """POST /sessions with optional model, preset and reasoning effort."""
 
         payload: dict[str, Any] = {"workspaceId": str(workspace_id)}
         if title:
@@ -964,6 +1058,8 @@ class DshAgentGateway:
             payload["model"] = model_name
         if agent_preset:
             payload["agentPreset"] = str(agent_preset)
+        if reasoning_effort:
+            payload["reasoningEffort"] = str(reasoning_effort)
         data = self._request("POST", "/sessions", json_body=payload, transport=transport)
         session_id = _extract_id(data, ("sessionId", "session_id", "id"))
         if not session_id:
@@ -1127,6 +1223,7 @@ class DshAgentGateway:
         should_stop: Optional[Any] = None,
         stats: Optional[DshTurnStats] = None,
         transport: Optional[httpx.BaseTransport] = None,
+        on_tool_event: Optional[Any] = None,
     ) -> Iterator[AgentEvent]:
         """POST /sessions/:id/prompt-stream and yield sanitized AgentEvents.
 
@@ -1165,6 +1262,7 @@ class DshAgentGateway:
                         session_id=str(session_id),
                         should_stop=should_stop,
                         transport=transport,
+                        on_tool_event=on_tool_event,
                     )
         except AgentGatewayError:
             raise
@@ -1409,6 +1507,7 @@ def stream_prompt(
     should_stop: Optional[Any] = None,
     stats: Optional[DshTurnStats] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    on_tool_event: Optional[Any] = None,
 ) -> Iterator[AgentEvent]:
     return gateway.stream_prompt(
         session_id,
@@ -1417,6 +1516,7 @@ def stream_prompt(
         should_stop=should_stop,
         stats=stats,
         transport=transport,
+        on_tool_event=on_tool_event,
     )
 
 
