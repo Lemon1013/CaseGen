@@ -152,7 +152,7 @@ const activeFilePagesText = computed(() =>
 
 const canLoadFullContent = computed(() => {
   const c = activeCitation.value
-  if (!c || !isExternal(c) || c.legacy || isLexiangCitation.value) return false
+  if (!c || !isExternal(c) || c.legacy || c.available === false || isLexiangCitation.value) return false
   const pid = props.projectId ?? projects.state.currentId
   return Boolean(pid && c.knowledge_source_id != null && c.file_path)
 })

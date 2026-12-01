@@ -7,6 +7,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from sqlmodel import Session, func, select
 
+from app import config
 from app.models.entities import (
     GenerationTask,
     Project,
@@ -17,10 +18,16 @@ from app.models.entities import (
 )
 from app.services.knowledge_providers import (
     ProjectKnowledgeSearchResult,
+    SourceWarning,
     search_project_knowledge,
 )
 from app.services.pipeline.common import _get_facade, _set_status
 from app.services.pipeline.context import _build_query, assemble_task_context
+from app.services.retrieval_agent import (
+    RetrievalExecutionError,
+    attach_checkpoint_to_run,
+    run_agent_retrieval,
+)
 from app.services.task_events import append_event
 from app.services.task_stream import task_stream
 
@@ -77,6 +84,33 @@ class ExternalKnowledgeRetrievalStrategy:
         if top_k is None:
             return search_fn(session, int(project_id), query)
         return search_fn(session, int(project_id), query, top_k=top_k)
+
+
+class DshAgentRetrievalStrategy:
+    """Autonomous multi-round retrieval strategy backed by DSH + wikiprj MCP."""
+
+    def retrieve(
+        self,
+        session: Session,
+        *,
+        project_id: int | None,
+        query: str,
+        top_k: int | None = None,
+    ) -> ProjectKnowledgeSearchResult:
+        # Fallback protocol entry when invoked without a GenerationTask context.
+        return ExternalKnowledgeRetrievalStrategy().retrieve(
+            session, project_id=project_id, query=query, top_k=top_k
+        )
+
+    def retrieve_for_task(
+        self,
+        session: Session,
+        *,
+        task: GenerationTask,
+        requirement: Requirement,
+        query: str,
+    ) -> tuple[ProjectKnowledgeSearchResult, str | None]:
+        return run_agent_retrieval(session, task, requirement, query=query)
 
 
 _DEFAULT_RETRIEVAL_STRATEGY: RetrievalStrategy = ExternalKnowledgeRetrievalStrategy()
@@ -177,6 +211,16 @@ def _build_external_metadata(hit: Any) -> dict[str, Any]:
     raw_file_pages = raw.get("file_pages")
     if isinstance(raw_file_pages, list) and raw_file_pages:
         meta["file_pages"] = raw_file_pages
+    for key in (
+        "external_project_id",
+        "evidence_mode",
+        "relevance",
+        "reason",
+        "section_id",
+        "section_complete",
+    ):
+        if raw.get(key) not in (None, ""):
+            meta[key] = raw[key]
     return meta
 
 
@@ -213,11 +257,91 @@ def run_retrieval_stage(
             session.commit()
 
     strategy = retrieval_strategy or get_retrieval_strategy()
-    search_res = strategy.retrieve(
-        session,
-        project_id=int(task.project_id) if task.project_id is not None else None,
-        query=query,
+    use_dsh_agent = (
+        isinstance(strategy, DshAgentRetrievalStrategy)
+        or (
+            retrieval_strategy is None
+            and _current_retrieval_strategy is _DEFAULT_RETRIEVAL_STRATEGY
+            and (getattr(config, "RETRIEVAL_EXECUTOR", "standard") or "standard").strip().lower() == "dsh"
+        )
     )
+    retrieval_run_id: str | None = None
+    extra_warnings: list[SourceWarning] = []
+
+    if use_dsh_agent:
+        dsh_strategy = (
+            strategy if isinstance(strategy, DshAgentRetrievalStrategy) else DshAgentRetrievalStrategy()
+        )
+        task_stream.status(
+            stream_task_id,
+            status="retrieving",
+            message="正在通过知识检索 Agent 多轮检索外部知识库",
+        )
+        try:
+            search_res, retrieval_run_id = dsh_strategy.retrieve_for_task(
+                session, task=task, requirement=requirement, query=query
+            )
+            session.expire_all()
+            refreshed = session.get(GenerationTask, task.id)
+            if refreshed is None or refreshed.status != "retrieving":
+                return refreshed or task
+            task = refreshed
+        except RetrievalExecutionError as exc:
+            session.expire_all()
+            refreshed = session.get(GenerationTask, task.id)
+            if refreshed is not None:
+                task = refreshed
+            if exc.category == "cancelled" or task.status != "retrieving":
+                return task
+            can_fallback = bool(getattr(config, "RETRIEVAL_AGENT_FALLBACK_TO_STANDARD", False)) or (
+                exc.category == "unsupported_sources"
+            )
+            if can_fallback:
+                fallback_msg = (
+                    f"Agent 知识检索未执行（{exc.category}），已自动回退标准单轮检索"
+                )
+                append_event(
+                    session,
+                    task.id,
+                    "retrieve",
+                    fallback_msg,
+                    detail={"category": exc.category, "fallback": "standard"},
+                )
+                extra_warnings.append(
+                    SourceWarning(
+                        source_id=None,
+                        source_name="知识检索 Agent",
+                        category=exc.category,
+                        message=fallback_msg,
+                    )
+                )
+                search_res = ExternalKnowledgeRetrievalStrategy().retrieve(
+                    session,
+                    project_id=int(task.project_id) if task.project_id is not None else None,
+                    query=query,
+                )
+            else:
+                error_msg = f"Agent 知识检索失败（{exc.category}），请检查配置或重试"
+                _set_status(task, "failed")
+                task.error_message = error_msg
+                session.add(task)
+                append_event(
+                    session,
+                    task.id,
+                    "retrieve",
+                    error_msg,
+                    detail={"category": exc.category, "executor": "dsh"},
+                )
+                session.commit()
+                session.refresh(task)
+                task_stream.fail(stream_task_id, message=error_msg)
+                return task
+    else:
+        search_res = strategy.retrieve(
+            session,
+            project_id=int(task.project_id) if task.project_id is not None else None,
+            query=query,
+        )
 
     status_map = {
         "none": "ready",
@@ -234,7 +358,7 @@ def run_retrieval_stage(
         knowledge_message = search_res.message or "外部知识库检索失败"
     else:
         knowledge_message = ""
-    source_warnings = [w.model_dump() for w in search_res.warnings]
+    source_warnings = [w.model_dump() for w in [*extra_warnings, *search_res.warnings]]
 
     raw_external_hits = [
         {
@@ -333,7 +457,8 @@ def run_retrieval_stage(
         ).one()
         or 0
     ) + 1
-    snapshot = {
+    agent_metadata = getattr(search_res, "agent_metadata", None) or {}
+    snapshot: dict[str, Any] = {
         "context": context,
         "conflict_groups": [],
         "requires_knowledge_decision": False,
@@ -341,6 +466,8 @@ def run_retrieval_stage(
         "knowledge_message": knowledge_message,
         "source_warnings": source_warnings,
     }
+    if agent_metadata:
+        snapshot["agent_retrieval"] = agent_metadata
     snapshot_json = json.dumps(snapshot, ensure_ascii=False, default=str)
     checkpoint = TaskRetrievalCheckpoint(
         task_id=task.id,
@@ -353,6 +480,8 @@ def run_retrieval_stage(
         version=1,
     )
     session.add(checkpoint)
+    session.flush()
+    attach_checkpoint_to_run(session, retrieval_run_id, checkpoint.id)
     _set_status(task, "awaiting_confirmation")
     append_event(
         session,

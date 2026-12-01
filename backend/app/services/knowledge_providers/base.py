@@ -105,6 +105,7 @@ class ProjectKnowledgeSearchResult(BaseModel):
     message: str = ""
     hits: list[KnowledgeHit] = Field(default_factory=list)
     warnings: list[SourceWarning] = Field(default_factory=list)
+    agent_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class KnowledgeProviderError(Exception):

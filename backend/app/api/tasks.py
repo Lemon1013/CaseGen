@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -1447,40 +1448,59 @@ def _stop_task_locked(
     *,
     user: Identity | None = None,
 ) -> TaskOut:
+    from app.services.retrieval_agent import cancel_retrieval_sessions, stop_active_retrieval
+
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.status != "generating":
+    if task.status not in {"generating", "retrieving"}:
         raise HTTPException(status_code=409, detail="仅生成中的任务可以停止")
 
-    # ``failed`` has no outgoing edge to ``generated``: the still-running
-    # worker polls the row between LLM calls (see task_pipeline) and exits
-    # cooperatively instead of overwriting this terminal state.
+    was_retrieving = task.status == "retrieving"
+    retrieval_cancel_ids = stop_active_retrieval(session, task_id) if was_retrieving else []
+    stop_msg = "已手动停止检索" if was_retrieving else "已手动停止生成"
+
+    # ``failed`` has no outgoing edge to ``generated``/``awaiting_confirmation``:
+    # the still-running worker polls the row and exits cooperatively instead of
+    # overwriting this terminal state.
     task.status = transition(task.status, "failed")
-    task.error_message = "已手动停止生成"
+    task.error_message = stop_msg
     task.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     session.add(task)
-    append_event(session, task.id, "generate", "用户手动停止生成")
-    checkpoint = session.exec(
-        select(TaskTestPointCheckpoint)
-        .where(TaskTestPointCheckpoint.task_id == task_id)
-        .where(TaskTestPointCheckpoint.status == "confirmed")
-        .order_by(col(TaskTestPointCheckpoint.attempt).desc())
-    ).first()
-    if checkpoint is not None:
-        # Release the lease: resume_status="stopped" is neither claimed|running
-        # (so recovery no longer treats it as a fresh claim) nor one of the
-        # reclaimable states (NULL/stale claim/completed), and the failed task
-        # is never selected by recover_generation_jobs anyway.  The token is
-        # kept for traceability; recovery would re-issue a fresh token first.
-        checkpoint.resume_status = "stopped"
-        checkpoint.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        session.add(checkpoint)
+    append_event(
+        session,
+        task.id,
+        "retrieve" if was_retrieving else "generate",
+        "用户手动停止检索" if was_retrieving else "用户手动停止生成",
+    )
+    if not was_retrieving:
+        checkpoint = session.exec(
+            select(TaskTestPointCheckpoint)
+            .where(TaskTestPointCheckpoint.task_id == task_id)
+            .where(TaskTestPointCheckpoint.status == "confirmed")
+            .order_by(col(TaskTestPointCheckpoint.attempt).desc())
+        ).first()
+        if checkpoint is not None:
+            # Release the lease: resume_status="stopped" is neither claimed|running
+            # (so recovery no longer treats it as a fresh claim) nor one of the
+            # reclaimable states (NULL/stale claim/completed), and the failed task
+            # is never selected by recover_generation_jobs anyway.  The token is
+            # kept for traceability; recovery would re-issue a fresh token first.
+            checkpoint.resume_status = "stopped"
+            checkpoint.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.add(checkpoint)
     session.commit()
     session.refresh(task)
+    if retrieval_cancel_ids:
+        threading.Thread(
+            target=cancel_retrieval_sessions,
+            args=(retrieval_cancel_ids,),
+            name="retrieval-stop-cancel",
+            daemon=True,
+        ).start()
     # Publish post-commit so the SSE terminal event agrees with durable state
     # (same ordering as _fail_task in the pipeline).
-    task_stream.fail(task_id, message="已手动停止生成")
+    task_stream.fail(task_id, message=stop_msg)
     return to_task_out(session, task, user=user)
 
 
@@ -1493,6 +1513,10 @@ def delete_task(task_id: int, session: Session = Depends(get_session)) -> dict:
 
 
 def _delete_task_locked(task_id: int, session: Session) -> dict:
+    from app.models.entities import TaskRetrievalRun, TaskReviewRun
+    from app.services.retrieval_agent import cleanup_retrieval_runs
+    from app.services.review_agent import cleanup_review_runs
+
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -1502,6 +1526,22 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
         raise HTTPException(status_code=409, detail="Cannot delete a task while it is running")
 
     requirement_id = task.requirement_id
+    review_runs = session.exec(select(TaskReviewRun).where(TaskReviewRun.task_id == task_id)).all()
+    review_cleanup = [
+        {"id": run.id, "session_id": run.dsh_session_id, "workspace_id": run.dsh_workspace_id}
+        for run in review_runs
+    ]
+    for run in review_runs:
+        session.delete(run)
+    retrieval_runs = session.exec(
+        select(TaskRetrievalRun).where(TaskRetrievalRun.task_id == task_id)
+    ).all()
+    retrieval_cleanup = [
+        {"id": run.id, "session_id": run.dsh_session_id, "workspace_id": run.dsh_workspace_id}
+        for run in retrieval_runs
+    ]
+    for run in retrieval_runs:
+        session.delete(run)
     stream_snapshot = task_stream.snapshot(task_id)
     expected_stream_id = (
         int(stream_snapshot["stream_id"])
@@ -1555,6 +1595,8 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
             session.delete(req)
 
     session.commit()
+    cleanup_review_runs(review_cleanup)
+    cleanup_retrieval_runs(retrieval_cleanup)
     if expected_stream_id is not None:
         task_stream.fail_if_active(
             task_id,
@@ -1631,9 +1673,9 @@ def _generate_task_locked(
         return to_task_out(session, task, user=user)
 
     task = _begin_status(
-        session, task, "retrieving", "retrieve", "后台开始检索 Wiki / 原文"
+        session, task, "retrieving", "retrieve", "后台开始检索外部知识库"
     )
-    _start_live_generate_stream(task, "后台开始检索 Wiki / 原文")
+    _start_live_generate_stream(task, "后台开始检索外部知识库")
     background_tasks.add_task(job_generate, task_id, auto_review)
     return to_task_out(session, task, user=user)
 

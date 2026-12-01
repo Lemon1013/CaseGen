@@ -355,6 +355,20 @@ def _migrate_0006_submitter_user_columns(engine: Engine) -> None:
             )
 
 
+def _migrate_0007_task_review_runs(engine: Engine) -> None:
+    """Add durable DSH review attempts without changing public review results."""
+    from app.models.entities import TaskReviewRun
+
+    TaskReviewRun.__table__.create(engine, checkfirst=True)
+
+
+def _migrate_0008_task_retrieval_runs(engine: Engine) -> None:
+    """Add durable DSH retrieval execution records and active-run ownership."""
+    from app.models.entities import TaskRetrievalRun
+
+    TaskRetrievalRun.__table__.create(engine, checkfirst=True)
+
+
 VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
     ("0001_v2_refactor_baseline", "Record v2 refactor baseline", _noop_baseline_migration),
     (
@@ -381,6 +395,16 @@ VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
         "0006_submitter_user_columns",
         "Add created_by_user_id and created_by_username to generation_tasks and test_cases",
         _migrate_0006_submitter_user_columns,
+    ),
+    (
+        "0007_task_review_runs",
+        "Add durable DSH review execution records and active-run ownership",
+        _migrate_0007_task_review_runs,
+    ),
+    (
+        "0008_task_retrieval_runs",
+        "Add durable DSH retrieval execution records and active-run ownership",
+        _migrate_0008_task_retrieval_runs,
     ),
 )
 

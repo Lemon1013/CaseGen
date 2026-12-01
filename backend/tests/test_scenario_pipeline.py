@@ -408,4 +408,34 @@ def test_point_generate_messages_and_default_prompts_align_with_scenario_contrac
     assert "### 待确认项" in gen_md
     assert "规则引用" in gen_md
     assert "场景质量与数据边界（25 分）" in rev_md
+    assert "[REQ]" in rev_md
     assert "测试场景" in opt_md
+
+    other = TestPoint(
+        task_id=1,
+        checkpoint_id=1,
+        stable_key="TP-002",
+        title="未确认撤单不生效",
+        verification_goal="验证未确认不生效",
+        dimension="negative",
+        priority="P1",
+    )
+    scoped_msgs = _build_point_generate_messages(
+        "sys",
+        req,
+        pt,
+        1,
+        2,
+        granularity="standard",
+        citations_text="[E2] 不可撤单条款 (rules/a.md)\n9:20-9:25 不可撤单。",
+        other_points=[pt, other],
+    )
+    scoped_user = scoped_msgs[1]["content"]
+    assert "# 本任务其他测试点（禁止越界重复覆盖）" in scoped_user
+    assert "- 未确认撤单不生效" in scoped_user
+    assert "- 9:20-9:25 不可撤单" not in scoped_user
+
+    from app.services.pipeline.review import _build_review_messages
+
+    rev_msgs = _build_review_messages(rev_md, req, CaseDraft(task_id=1, version=1, content_md="## TC-001-01"), [])
+    assert "# 需求 [REQ]" in rev_msgs[1]["content"]

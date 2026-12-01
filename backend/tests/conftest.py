@@ -2,6 +2,7 @@ import os
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -16,13 +17,16 @@ if str(BACKEND_ROOT) not in sys.path:
 # test run can never migrate or seed the developer's real data/ directory.
 def _resolve_session_root() -> Path:
     cache_dir = BACKEND_ROOT / ".pytest_cache"
+    # Separate exec/container PID namespaces can both report the same PID.
+    # Never let one pytest session clean another session's database files.
+    session_name = f"casegen-{os.getpid()}-{uuid.uuid4().hex}"
     try:
-        probe = cache_dir / f"probe-{os.getpid()}"
+        probe = cache_dir / f"probe-{session_name}"
         probe.mkdir(parents=True, exist_ok=True)
         probe.rmdir()
-        return cache_dir / f"casegen-{os.getpid()}"
+        return cache_dir / session_name
     except Exception:
-        return Path(tempfile.gettempdir()) / "casegen_pytest_cache" / f"casegen-{os.getpid()}"
+        return Path(tempfile.gettempdir()) / "casegen_pytest_cache" / session_name
 
 
 _PYTEST_SESSION_ROOT = _resolve_session_root()

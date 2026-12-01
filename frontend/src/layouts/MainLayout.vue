@@ -94,7 +94,7 @@ function onUserCommand(command: unknown) {
   }
 }
 
-function visible<T extends { adminOnly?: boolean }>(items: T[]): T[] {
+function visible<T extends { path: string; adminOnly?: boolean }>(items: T[]): T[] {
   return auth.isAdmin ? items : items.filter((item) => !item.adminOnly)
 }
 
