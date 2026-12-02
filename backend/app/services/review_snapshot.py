@@ -24,6 +24,7 @@ from app.models.entities import (
 from app.services.case_management import split_case_draft
 from app.services.pipeline.common import _resolve_prompt_by_type
 from app.services.test_points import task_dimensions
+from app.services.task_citations import task_citation_label_map
 
 
 class ReviewSnapshotError(ValueError):
@@ -100,6 +101,7 @@ def capture_review_rows(
         select(TaskCitation).where(TaskCitation.task_id == task_id).order_by(TaskCitation.id)
     ).all()
     by_id = {row.id: row for row in rows}
+    global_labels = task_citation_label_map(rows)
     frozen_citations: dict[int, dict] = {}
     supplemental_text = ""
     if retrieval is not None:
@@ -148,6 +150,7 @@ def capture_review_rows(
         ).all())
         if set(citation_ids) - by_id.keys():
             raise ReviewSnapshotError("测试点关联的引用不属于当前任务")
+        citation_ids = [cid for cid in citation_ids if cid in selected_ids]
         bound_cases = [link.case_key for link in links if link.test_point_id == point.id]
         bound_cases += [s["case_key"] for s in sections if point.stable_key.upper() in s.get("test_point_keys", [])]
         bound_cases = list(dict.fromkeys(bound_cases))
@@ -158,32 +161,20 @@ def capture_review_rows(
             "is_excluded": point.is_excluded, "citation_ids": citation_ids,
             "case_keys": bound_cases,
         })
-        # Generation enumerates external citations anew for EACH test point.
-        # Preserve that scope: [E1] can denote a different row in another case.
+        # Match _citations_for_point: subsetting must never renumber citations.
         mapping = {}
-        external_index = 0
         for cid in sorted(citation_ids or selected_ids):
-            row = by_id[cid]
-            if row.citation_type == "external":
-                external_index += 1
-                label = f"[E{external_index}]"
-            else:
-                label = f"[{row.citation_type}]"
+            label = global_labels[cid]
             mapping[label] = cid
             all_labels.add(label)
         aliases.append({"test_point_key": point.stable_key, "case_keys": bound_cases, "labels": mapping})
 
     evidence = []
-    counters: dict[str, int] = {}
     for cid in selected_ids:
         row = by_id[cid]
         frozen = frozen_citations.get(cid, {})
         kind = row.citation_type
-        counters[kind] = counters.get(kind, 0) + 1
-        fallback = f"[E{counters[kind]}]" if kind == "external" else (
-            f"[S{counters[kind]}]" if kind == "source" else f"[{counters[kind]}]"
-        )
-        label = frozen.get("label") or fallback
+        label = global_labels[cid]
         all_labels.add(label)
         evidence.append({
             "id": cid, "label": label, "citation_type": kind,
@@ -211,6 +202,7 @@ def capture_review_rows(
         }),
         "test_points.json": json_bytes({"points": point_data}),
         "citations.json": json_bytes({
+            "label_scope": "task",
             "citations": evidence, "supplemental_text": supplemental_text,
             "per_test_point_aliases": aliases,
         }),

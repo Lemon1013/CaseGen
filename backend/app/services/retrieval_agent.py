@@ -32,6 +32,7 @@ from app.services import agent_gateway
 from app.services.knowledge_providers.base import (
     KnowledgeHit,
     ProjectKnowledgeSearchResult,
+    SourceRetrievalStatus,
     parse_json_dict,
 )
 from app.services.llm_http import select_environment_proxy
@@ -40,6 +41,7 @@ from app.services.task_events import append_event
 from app.services.task_locks import task_locks
 from app.services.task_state import transition
 from app.services.test_points import task_dimensions
+from app.services.retrieval_scope import SERVER_NAME_RE, read_weknora_evidence, write_scope
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,8 @@ class AllowedWikiSource:
     external_project_id: str
     external_project_name: str
     weight: float = 1.0
+    mcp_server_name: str = "casegen_wiki"
+    top_k: int = 6
 
 
 def _normalize_uuid(value: Any) -> str:
@@ -93,7 +97,7 @@ def resolve_allowed_sources(
     session: Session,
     project_id: int | None,
 ) -> tuple[list[AllowedWikiSource], list[ProjectKnowledgeSource]]:
-    """Return enabled ``llm_wiki_django`` sources plus any other enabled sources."""
+    """Return MCP-capable bound sources and remaining enabled sources."""
     if project_id is None:
         return [], []
     rows = session.exec(
@@ -110,7 +114,7 @@ def resolve_allowed_sources(
     allowed: list[AllowedWikiSource] = []
     others: list[ProjectKnowledgeSource] = []
     for row in rows:
-        if row.provider_type != "llm_wiki_django":
+        if row.provider_type not in {"llm_wiki_django", "weknora"}:
             others.append(row)
             continue
         cfg = parse_json_dict(row.config_json)
@@ -118,6 +122,16 @@ def resolve_allowed_sources(
         if not ext_pid:
             others.append(row)
             continue
+        server_name = str(cfg.get("mcp_server_name") or (
+            "weknora" if row.provider_type == "weknora" else "casegen_wiki"
+        )).strip()
+        if not SERVER_NAME_RE.fullmatch(server_name):
+            raise RetrievalExecutionError("source_configuration", "MCP 服务名称无效")
+        try:
+            raw_top_k = int(cfg.get("top_k") if cfg.get("top_k") is not None else 6)
+        except (TypeError, ValueError):
+            raw_top_k = 6
+        source_top_k = max(1, min(raw_top_k, 50))
         allowed.append(
             AllowedWikiSource(
                 source_id=int(row.id) if row.id is not None else 0,
@@ -126,6 +140,8 @@ def resolve_allowed_sources(
                 external_project_id=ext_pid,
                 external_project_name=str(cfg.get("external_project_name") or ""),
                 weight=float(row.weight if row.weight is not None else 1.0),
+                mcp_server_name=server_name,
+                top_k=source_top_k,
             )
         )
     return allowed, others
@@ -139,7 +155,7 @@ def resolve_allowed_sources(
 @dataclass
 class _SectionAccumulator:
     project_id: str
-    chunk_id: int
+    chunk_id: int | str
     path: str = ""
     title: str = ""
     heading_path: str = ""
@@ -211,6 +227,10 @@ def _short_tool_kind(tool_name: str) -> str:
         return "wiki_search"
     if lower == "wiki_read_evidence" or lower.endswith("__wiki_read_evidence"):
         return "wiki_read_evidence"
+    if lower.endswith("__search_knowledge"):
+        return "weknora_search"
+    if lower.endswith("__read_document"):
+        return "weknora_read"
     return ""
 
 
@@ -265,8 +285,8 @@ class ToolLedger:
     def __init__(self) -> None:
         self._pending_by_id: dict[str, dict[str, Any]] = {}
         self._pending_fifo: list[dict[str, Any]] = []
-        self.search_records: dict[tuple[str, int], dict[str, Any]] = {}
-        self.section_records: dict[tuple[str, int], _SectionAccumulator] = {}
+        self.search_records: dict[tuple[str, int | str], dict[str, Any]] = {}
+        self.section_records: dict[tuple[str, int | str], _SectionAccumulator] = {}
         self.tool_calls_count: int = 0
         self.search_calls_count: int = 0
         self.read_calls_count: int = 0
@@ -292,12 +312,12 @@ class ToolLedger:
         if call_id:
             self._pending_by_id[call_id] = entry
         self._pending_fifo.append(entry)
-        if tool_kind == "wiki_search":
+        if tool_kind in {"wiki_search", "weknora_search"}:
             self.search_calls_count += 1
             query = str(args.get("query") or "").strip()
             if query:
                 self.queries.append(query[:200])
-        elif tool_kind == "wiki_read_evidence":
+        elif tool_kind in {"wiki_read_evidence", "weknora_read"}:
             self.read_calls_count += 1
 
     def _pop_call(self, call_id: str, fallback_name: str) -> dict[str, Any]:
@@ -408,7 +428,34 @@ class ToolLedger:
     def register_direct_section(self, payload: Mapping[str, Any]) -> None:
         self._ingest_section_payload(payload, {})
 
-    def lookup(self, project_id: str, chunk_id: int) -> tuple[dict[str, Any] | None, _SectionAccumulator | None]:
+    def load_weknora_evidence(self, workspace: Path, run_id: str, sources: list[AllowedWikiSource]) -> None:
+        try:
+            rows = read_weknora_evidence(workspace, run_id, sources)
+        except (ValueError, OSError, TypeError, AttributeError) as exc:
+            raise RetrievalExecutionError("scope_verification", "检索范围守卫或可信证据账本未通过核验，请检查 DSH preset 部署") from exc
+        for row in rows:
+            key = (row["knowledge_base_id"], row["chunk_id"])
+            entry = {
+                "project_id": row["knowledge_base_id"], "chunk_id": row["chunk_id"],
+                "path": "chunks/" + row["chunk_id"], "title": str(row.get("title") or ""),
+                "snippet": row["content"], "score": float(row.get("score") or 0),
+                "knowledge_id": row["knowledge_id"],
+            }
+            existing = self.search_records.get(key)
+            # Search scores belong to different subqueries. Retain the best
+            # observed hit, as the Django ledger does, instead of letting a
+            # broad final query overwrite stronger evidence from an earlier one.
+            if existing is None or (
+                row["tool"] == "search_knowledge"
+                and entry["score"] > float(existing.get("score") or 0)
+            ):
+                self.search_records[key] = entry
+            if row["tool"] == "read_document":
+                acc = _SectionAccumulator(project_id=key[0], chunk_id=key[1])
+                acc.add_slice(offset=0, content=row["content"], path=entry["path"], title=entry["title"])
+                self.section_records[key] = acc
+
+    def lookup(self, project_id: str, chunk_id: int | str) -> tuple[dict[str, Any] | None, _SectionAccumulator | None]:
         key = (project_id, chunk_id)
         return self.search_records.get(key), self.section_records.get(key)
 
@@ -569,9 +616,11 @@ def parse_and_validate_retrieval_payload(
     knowledge_gaps = _clean_str_list(payload.get("knowledge_gaps"))
 
     verified_hits: list[KnowledgeHit] = []
-    seen_keys: set[tuple[str, int]] = set()
+    seen_keys: set[tuple[str, int | str]] = set()
+    accepted_per_source: dict[str, int] = {}
     dropped_unauthorized = 0
     dropped_unverified = 0
+    dropped_over_top_k = 0
     cap = max(1, int(max_citations))
 
     for rank, item in enumerate(raw_hits):
@@ -589,12 +638,14 @@ def parse_and_validate_retrieval_payload(
         if isinstance(raw_chunk_id, bool):
             dropped_unverified += 1
             continue
-        try:
-            chunk_id = int(raw_chunk_id)
-        except (TypeError, ValueError):
-            dropped_unverified += 1
-            continue
-        if chunk_id <= 0:
+        if source.provider_type == "weknora":
+            chunk_id = _normalize_uuid(raw_chunk_id) if isinstance(raw_chunk_id, str) else ""
+        else:
+            try:
+                chunk_id = int(raw_chunk_id)
+            except (TypeError, ValueError):
+                chunk_id = 0
+        if not chunk_id or (isinstance(chunk_id, int) and chunk_id <= 0):
             dropped_unverified += 1
             continue
         dedupe_key = (ext_pid, chunk_id)
@@ -602,7 +653,7 @@ def parse_and_validate_retrieval_payload(
             continue
 
         search_rec, section_acc = ledger.lookup(ext_pid, chunk_id)
-        if search_rec is None and section_acc is None and verify_via_mcp:
+        if search_rec is None and section_acc is None and verify_via_mcp and source.provider_type == "llm_wiki_django":
             fetched = _fetch_mcp_evidence(ext_pid, chunk_id, transport=mcp_transport)
             if fetched:
                 ledger.register_direct_section(fetched)
@@ -612,6 +663,11 @@ def parse_and_validate_retrieval_payload(
             continue
 
         seen_keys.add(dedupe_key)
+        source_cap = max(1, int(getattr(source, "top_k", 6) or 6))
+        if accepted_per_source.get(ext_pid, 0) >= source_cap:
+            dropped_over_top_k += 1
+            continue
+        accepted_per_source[ext_pid] = accepted_per_source.get(ext_pid, 0) + 1
         relevance = str(item.get("relevance") or "medium").strip().lower()
         if relevance not in _RELEVANCE_SCORE:
             relevance = "medium"
@@ -673,11 +729,13 @@ def parse_and_validate_retrieval_payload(
                 highlight_terms=[],
                 raw={
                     "external_project_id": ext_pid,
+                    "knowledge_id": search_rec.get("knowledge_id") if search_rec else None,
                     "evidence_mode": evidence_mode,
                     "relevance": relevance,
                     "reason": reason,
                     "section_id": section_acc.section_id if section_acc else None,
                     "section_complete": bool(section_acc.complete) if section_acc else False,
+                    "retrieval_mode": "agent_mcp",
                 },
             )
         )
@@ -688,6 +746,22 @@ def parse_and_validate_retrieval_payload(
             "Agent 返回 ready 但所有引用均未通过工具账本核验",
         )
 
+    counts_by_source: dict[int, int] = {}
+    for hit in verified_hits:
+        if hit.source_id is not None:
+            counts_by_source[int(hit.source_id)] = counts_by_source.get(int(hit.source_id), 0) + 1
+    source_statuses = [
+        SourceRetrievalStatus(
+            source_id=src.source_id,
+            source_name=src.source_name,
+            provider_type=src.provider_type,
+            mode="agent_mcp",
+            status="succeeded" if counts_by_source.get(src.source_id, 0) > 0 else "no_hits",
+            hit_count=counts_by_source.get(src.source_id, 0),
+        )
+        for src in allowed_source_map.values()
+    ]
+
     audit = {
         "schema_version": SCHEMA_VERSION,
         "status": "ready" if verified_hits else "no_hits",
@@ -697,6 +771,7 @@ def parse_and_validate_retrieval_payload(
         "verified_hit_count": len(verified_hits),
         "dropped_unauthorized_count": dropped_unauthorized,
         "dropped_unverified_count": dropped_unverified,
+        "dropped_over_top_k_count": dropped_over_top_k,
         "ledger": ledger.summary(),
     }
 
@@ -708,6 +783,7 @@ def parse_and_validate_retrieval_payload(
                 message="Agent 多轮检索未命中有效外部知识证据",
                 hits=[],
                 warnings=[],
+                source_statuses=source_statuses,
                 agent_metadata=audit,
             ),
             audit,
@@ -720,6 +796,7 @@ def parse_and_validate_retrieval_payload(
             message="",
             hits=verified_hits,
             warnings=[],
+            source_statuses=source_statuses,
             agent_metadata=audit,
         ),
         audit,
@@ -909,6 +986,9 @@ def _build_retrieval_prompt(
                 "source_name": src.source_name,
                 "external_project_id": src.external_project_id,
                 "external_project_name": src.external_project_name,
+                "provider_type": src.provider_type,
+                "mcp_server_name": src.mcp_server_name,
+                "top_k": src.top_k,
             }
             for src in allowed_sources
         ],
@@ -921,8 +1001,13 @@ def _build_retrieval_prompt(
         [
             "执行本次 CaseGen 外部知识库多轮检索，严格遵循 preset 的四步工作流与安全边界。",
             "任务上下文：" + json.dumps(payload, ensure_ascii=False),
-            "要求：1) 仅查询 allowed_sources 内的 external_project_id；2) 拆分多子意图进行多轮 wiki_search，"
-            "对关键条款/表格/公式/被截断摘要调用 wiki_read_evidence 补读完整章节；3) 严格剔除跨模块噪音，"
+            "要求：1) 仅查询 allowed_sources 内的 external_project_id。WeKnora 使用对应 mcp_server_name 的 "
+            "search_knowledge，每次显式传 knowledge_base_ids（只能包含绑定 ID，禁止省略、空数组、库名称或全库检索）；"
+            "read_document 的 knowledge_id 必须来自本次受限搜索。Django 使用 wiki_search/wiki_read_evidence。"
+            "2) 拆分多子意图，多轮搜索并补读关键条款；3) 严格剔除跨模块噪音，按相关性排序精简，"
+            "每个知识源最终保留的引用数不得超过该源配置的 top_k（总计不超过 limits.max_citations）。"
+            "最终 hits 的 external_project_id 填对应知识库 ID，chunk_id 填工具返回的真实片段 ID"
+            "（WeKnora 为 UUID 字符串，Django 为整数），禁止用文档 ID 代替片段 ID；"
             "最终只输出符合 retrieval-result.v1 的单个合法 JSON 对象。",
         ]
     )
@@ -951,7 +1036,7 @@ def run_agent_retrieval(
     if not allowed_sources:
         raise RetrievalExecutionError(
             "unsupported_sources",
-            "当前项目未配置支持 MCP 的 llm_wiki_django 外部知识库",
+            "当前项目未配置支持 MCP 的 Django Wiki 或 WeKnora 外部知识库",
         )
     if not config.AGENT_ENABLED:
         raise RetrievalExecutionError("agent_disabled", "AGENT_ENABLED 未开启")
@@ -960,12 +1045,21 @@ def run_agent_retrieval(
     session.commit()
 
     allowed_source_map = {src.external_project_id: src for src in allowed_sources}
+    if len(allowed_source_map) != len(allowed_sources):
+        raise RetrievalExecutionError("source_configuration", "重复的知识库 ID，请避免重复绑定同一知识库")
+    server_providers: dict[str, str] = {}
+    for source in allowed_sources:
+        old = server_providers.setdefault(source.mcp_server_name, source.provider_type)
+        if old != source.provider_type:
+            raise RetrievalExecutionError("source_configuration", "不同类型知识源不能使用同名 MCP 服务")
+    source_total_cap = sum(max(1, int(src.top_k)) for src in allowed_sources)
+    effective_max_citations = min(max(1, int(config.RETRIEVAL_AGENT_MAX_CITATIONS)), source_total_cap)
     settings = {
         "requested_model": config.RETRIEVAL_AGENT_MODEL,
         "preset": config.RETRIEVAL_AGENT_PRESET,
         "timeout_sec": int(config.RETRIEVAL_AGENT_TIMEOUT_SEC),
-        "max_tool_calls": int(config.RETRIEVAL_AGENT_MAX_TOOL_CALLS),
-        "max_citations": int(config.RETRIEVAL_AGENT_MAX_CITATIONS),
+        "max_tool_calls": min(24, int(config.RETRIEVAL_AGENT_MAX_TOOL_CALLS)),
+        "max_citations": effective_max_citations,
     }
 
     run_id: str | None = None
@@ -1030,6 +1124,7 @@ def run_agent_retrieval(
                     "reasoning_effort": reasoning_effort,
                 }
                 workspace = _workspace(run_id)
+                write_scope(workspace, run_id, allowed_sources, settings["max_tool_calls"])
                 _advance(
                     engine,
                     run_id,
@@ -1115,6 +1210,7 @@ def run_agent_retrieval(
                     return "".join(turn_chunks)
 
                 raw_output = _run_turn(prompt)
+                ledger.load_weknora_evidence(workspace, run_id, allowed_sources)
                 try:
                     search_res, audit = parse_and_validate_retrieval_payload(
                         raw_output,
@@ -1136,6 +1232,7 @@ def run_agent_retrieval(
                         "请仅基于你刚才已检索到的结果，重新输出一个严格合法的 retrieval-result.v1 JSON 对象。"
                     )
                     repaired_output = _run_turn(repair_prompt)
+                    ledger.load_weknora_evidence(workspace, run_id, allowed_sources)
                     search_res, audit = parse_and_validate_retrieval_payload(
                         repaired_output,
                         allowed_source_map=allowed_source_map,

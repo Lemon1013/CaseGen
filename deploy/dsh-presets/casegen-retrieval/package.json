@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-casegen-retrieval-preset",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -9,6 +9,7 @@
   "files": [
     "cordis.patch.yml",
     "retrieval-tool-restrict.mjs",
+    "retrieval-scope.mjs",
     "README.md"
   ],
   "dsh": {

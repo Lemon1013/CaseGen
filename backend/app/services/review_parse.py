@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from app import config
+from app.services.task_citations import canonical_citation_label
 
 
 _DEFAULTS: dict[str, Any] = {
@@ -99,12 +100,9 @@ def _validate_ref_list(
         if not isinstance(entry, str) or not entry.strip():
             raise ValueError(field_error)
         cleaned = entry.strip()
+        if allow_bare_citation:
+            cleaned = canonical_citation_label(cleaned)
         upper = cleaned.upper()
-        if upper not in allowed and allow_bare_citation and not (cleaned.startswith("[") and cleaned.endswith("]")):
-            bracketed = f"[{cleaned}]"
-            if bracketed.upper() in allowed:
-                cleaned = bracketed
-                upper = cleaned.upper()
         if upper not in allowed:
             raise ValueError(membership_error)
         if upper not in seen:
@@ -372,7 +370,7 @@ def validate_agent_review_payload(
 
     allowed_cases = {key.upper() for key in case_keys}
     allowed_points = {key.upper() for key in point_keys}
-    allowed_labels = {label.upper() for label in citation_labels}
+    allowed_labels = {canonical_citation_label(label) for label in citation_labels}
     has_numeric_labels = any(re.fullmatch(r"\[\d+\]", label) for label in allowed_labels)
 
     raw_issues = data["issues"]

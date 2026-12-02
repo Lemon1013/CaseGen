@@ -125,7 +125,8 @@ apply(
 )
 
 assert.equal(installs.length, 1)
-assert.deepEqual([...installs[0]].sort(), [READ_TOOL, SEARCH_TOOL])
+// An agent without a trusted CaseGen scope must expose no retrieval tools.
+assert.deepEqual([...installs[0]], [])
 callbacks.get('agent/created')({ agent: retriever })
 assert.equal(installs.length, 1)
 callbacks.get('agent/disposed')({ agent: retriever })

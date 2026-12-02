@@ -45,8 +45,9 @@ def active_review_run_ids() -> set[str]:
 
 
 class ReviewExecutionError(RuntimeError):
-    def __init__(self, category: str):
+    def __init__(self, category: str, *, validation_error: str = ""):
         self.category = category
+        self.validation_error = validation_error
         super().__init__("Agent 评审未完成，请查看任务事件后重试")
 
 
@@ -70,7 +71,7 @@ def _advance(engine: Engine, run_id: str, **values: Any) -> None:
         store.commit()
 
 
-def _fail(engine: Engine, run_id: str, category: str) -> None:
+def _fail(engine: Engine, run_id: str, category: str, *, validation_error: str = "") -> None:
     with Session(engine) as store:
         # Also works for wait=1 callers holding the API's task mutex: the
         # watchdog must be able to fail and cancel them from another thread.
@@ -86,9 +87,13 @@ def _fail(engine: Engine, run_id: str, category: str) -> None:
         if _owns(task, run):
             task.status = transition(task.status, "failed")
             task.error_message = f"Agent 评审未完成（{category}），请重试"
+            if category == "invalid_result" and validation_error:
+                task.error_message = f"Agent 评审结果校验失败（invalid_result）：{validation_error}，请重试"
             store.add(task)
-            append_event(store, task.id, "review", task.error_message,
-                         detail={"review_run_id": run.id, "category": category})
+            detail = {"review_run_id": run.id, "category": category}
+            if validation_error:
+                detail["validation_error"] = validation_error
+            append_event(store, task.id, "review", task.error_message, detail=detail)
         store.add(run)
         store.commit()
 
@@ -257,6 +262,9 @@ def _execute(engine: Engine, run_id: str, data: ReviewInput, settings: dict[str,
                     "issues 使用 {\"severity\":\"严重|一般|建议\",\"case_keys\":[],\"point_keys\":[],\"citations\":[],\"message\":\"...\"} 对象数组，"
                     "missing_scenarios 使用 {\"point_keys\":[],\"citations\":[],\"message\":\"...\"} 对象数组，"
                     "prompt_improvement_hints 为字符串数组。",
+                    "本次 citations.json 的 label_scope 为 task：引用使用任务级统一编号，"
+                    "同一 [E#]/[S#] 在不同测试点中指向同一证据，不按测试点重新编号；"
+                    "per_test_point_aliases 仅列出各测试点可用的任务级编号，引用子集中的编号空缺属于正常情况。",
                 ])
                 chunks: list[str] = []
                 chars = 0
@@ -292,7 +300,7 @@ def _execute(engine: Engine, run_id: str, data: ReviewInput, settings: dict[str,
                     )
                 except ValueError as exc:
                     logger.warning("Agent 评审结果校验失败 run_id=%s reason=%s", run_id, exc)
-                    raise ReviewExecutionError("invalid_result") from None
+                    raise ReviewExecutionError("invalid_result", validation_error=str(exc)) from None
         except Exception:
             if control.session_id:
                 cancel_review_sessions([control.session_id])
@@ -396,7 +404,8 @@ def run_agent_review(session: Session, task_id: int) -> GenerationTask:
     except Exception as exc:
         if run_id:
             category = exc.category if isinstance(exc, (ReviewExecutionError, agent_gateway.AgentGatewayError)) else "input_error"
-            _fail(engine, run_id, category)
+            validation_error = exc.validation_error if isinstance(exc, ReviewExecutionError) else ""
+            _fail(engine, run_id, category, validation_error=validation_error)
             logger.warning("Agent 评审失败 category=%s error_type=%s", category, type(exc).__name__)
         else:
             raise

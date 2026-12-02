@@ -7,13 +7,13 @@ from sqlmodel import Session, col, select
 from app.models.entities import (
     CaseDraft,
     GenerationTask,
-    TaskCitation,
     TestPoint,
     TestPointCaseLink,
     TestPointCitation,
 )
 from app.services.case_management import CaseDraftParseError, split_case_draft
 from app.services.test_points import latest_checkpoint
+from app.services.task_citations import effective_task_citations
 
 
 _DRAFT_COVERAGE_STATUSES = {"generated", "reviewing", "reviewed", "optimizing"}
@@ -96,14 +96,12 @@ def build_coverage(session: Session, task_id: int) -> dict:
     case_links = session.exec(
         select(TestPointCaseLink).where(TestPointCaseLink.test_point_id.in_(point_ids))
     ).all() if point_ids else []
-    citations = session.exec(
-        select(TaskCitation)
-        .where(TaskCitation.task_id == task_id)
-        .order_by(col(TaskCitation.id).asc())
-    ).all()
+    citations = effective_task_citations(session, task_id)
+    allowed_citation_ids = {int(row.id) for row in citations}
     citation_by_point: dict[int, list[int]] = {}
     for link in citation_links:
-        citation_by_point.setdefault(int(link.test_point_id), []).append(int(link.citation_id))
+        if int(link.citation_id) in allowed_citation_ids:
+            citation_by_point.setdefault(int(link.test_point_id), []).append(int(link.citation_id))
     cases_by_point: dict[int, list[int]] = {}
     for link in case_links:
         cases_by_point.setdefault(int(link.test_point_id), []).append(int(link.test_case_id))

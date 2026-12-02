@@ -19,6 +19,7 @@ from app.models.entities import (
     TestPoint,
 )
 from app.services.case_management import CASE_HEADING_RE, split_case_draft
+from app.services.task_citations import effective_task_citations, task_citation_label_map
 from app.services.pipeline.common import _focus_tags, _reference_cases_for_task
 from app.services.test_points import (
     point_citation_ids,
@@ -839,23 +840,7 @@ def _task_citation_label_map(session: Session, task_id: int) -> dict[int, str]:
         .where(TaskCitation.task_id == task_id)
         .order_by(col(TaskCitation.id).asc())
     ).all()
-    label_map: dict[int, str] = {}
-    wiki_index = 0
-    source_index = 0
-    external_index = 0
-    for row in all_rows:
-        if row.id is None:
-            continue
-        if row.citation_type == "source":
-            source_index += 1
-            label_map[int(row.id)] = f"[S{source_index}]"
-        elif row.citation_type == "external":
-            external_index += 1
-            label_map[int(row.id)] = f"[E{external_index}]"
-        else:
-            wiki_index += 1
-            label_map[int(row.id)] = f"[{wiki_index}]"
-    return label_map
+    return task_citation_label_map(all_rows)
 
 
 def _citations_for_point(
@@ -875,12 +860,7 @@ def _citations_for_point(
     if not c_ids:
         return ""
     label_map = _task_citation_label_map(session, task_id)
-    rows = session.exec(
-        select(TaskCitation)
-        .where(TaskCitation.task_id == task_id)
-        .where(TaskCitation.id.in_(c_ids))
-        .order_by(col(TaskCitation.id).asc())
-    ).all()
+    rows = [row for row in effective_task_citations(session, task_id) if row.id in c_ids]
     if not rows:
         return ""
     parts: list[str] = []

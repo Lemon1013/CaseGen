@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import type { RetrievalCheckpoint, TaskCitation } from '../../api/tasks'
+import type { RetrievalCheckpoint, RetrievalSourceStatus, TaskCitation } from '../../api/tasks'
 
 export interface RetrievalConfirmPayload {
   selectedCitationIds: number[]
@@ -49,6 +49,18 @@ function toggleCitation(id: number) {
   else expandedCitations.add(id)
 }
 
+function citationFullContent(item: TaskCitation): string {
+  return item.evidence_snippet?.trim() || item.content_excerpt?.trim() || item.snippet || ''
+}
+
+function citationPreview(item: TaskCitation): string {
+  return item.snippet || citationFullContent(item)
+}
+
+function citationCanExpand(item: TaskCitation): boolean {
+  return citationPreview(item).length >= 120 || citationFullContent(item) !== citationPreview(item)
+}
+
 function readMetaString(meta: Record<string, unknown> | undefined, key: string): string {
   const val = meta?.[key]
   return typeof val === 'string' ? val.trim() : ''
@@ -93,14 +105,67 @@ function citationBadgeType(item: TaskCitation): 'success' | 'primary' | 'warning
   return 'primary'
 }
 
+function retrievalModeLabel(mode: string): string {
+  if (mode === 'agent_mcp') return 'Agent 检索'
+  if (mode === 'provider_api') return '接口检索'
+  return ''
+}
+
+function isAgentCitation(item: TaskCitation): boolean {
+  return readMetaString(item.external_metadata, 'retrieval_mode') === 'agent_mcp'
+}
+
+function agentRelevanceLabel(item: TaskCitation): string {
+  const relevance = readMetaString(item.external_metadata, 'relevance')
+  const labels: Record<string, string> = { high: '高', medium: '中', low: '低' }
+  return labels[relevance] || '未提供'
+}
+
+function agentRelevanceType(item: TaskCitation): 'success' | 'warning' | 'info' {
+  const relevance = readMetaString(item.external_metadata, 'relevance')
+  if (relevance === 'high') return 'success'
+  if (relevance === 'medium') return 'warning'
+  return 'info'
+}
+
+function agentSelectionReason(item: TaskCitation): string {
+  return readMetaString(item.external_metadata, 'reason') || '未提供选用理由'
+}
+
+function sourceStatusTagType(item: RetrievalSourceStatus): 'success' | 'info' | 'warning' | 'danger' {
+  if (item.status === 'failed') return 'danger'
+  if (item.status === 'fallback_api') return 'warning'
+  if (item.status === 'no_hits') return 'info'
+  return 'success'
+}
+
+function sourceStatusText(item: RetrievalSourceStatus): string {
+  const modeText = retrievalModeLabel(item.mode) || '接口检索'
+  if (item.status === 'failed') {
+    return `${modeText} · 失败`
+  }
+  if (item.status === 'fallback_api') {
+    return item.hit_count > 0 ? `已回退接口 · ${item.hit_count} 条` : '已回退接口 · 无命中'
+  }
+  if (item.status === 'no_hits' || item.hit_count === 0) {
+    return `${modeText} · 无命中`
+  }
+  return `${modeText} · ${item.hit_count} 条`
+}
+
 function citationMetaType(item: TaskCitation): string {
   if (item.legacy) return '历史引用'
   if (item.citation_type === 'external') {
     const { sourceName, providerName } = citationSourceInfo(item)
-    if (sourceName && providerName) return `来源：${sourceName}（${providerName}）`
-    if (sourceName) return `来源：${sourceName}`
-    if (providerName) return `来源：${providerName}`
-    return '外部知识'
+    const modeLabel = retrievalModeLabel(readMetaString(item.external_metadata, 'retrieval_mode'))
+    const base = sourceName && providerName
+      ? `来源：${sourceName}（${providerName}）`
+      : sourceName
+        ? `来源：${sourceName}`
+        : providerName
+          ? `来源：${providerName}`
+          : '外部知识'
+    return modeLabel ? `${base} · ${modeLabel}` : base
   }
   return item.citation_type || '知识'
 }
@@ -168,6 +233,21 @@ function handleConfirm() {
       </template>
     </el-alert>
 
+    <div v-if="checkpoint.source_statuses?.length" class="checkpoint-source-statuses">
+      <span class="checkpoint-source-statuses-label">知识源状态：</span>
+      <el-tag
+        v-for="(src, idx) in checkpoint.source_statuses"
+        :key="`${src.source_id ?? 'src'}-${idx}`"
+        size="small"
+        effect="plain"
+        :type="sourceStatusTagType(src)"
+        :title="src.message || undefined"
+        class="checkpoint-source-tag"
+      >
+        {{ src.source_name || providerLabel(src.provider_type || '') || '外部知识库' }} · {{ sourceStatusText(src) }}
+      </el-tag>
+    </div>
+
     <el-checkbox-group
       v-if="checkpoint.candidate_citations.length"
       v-model="selectedCitationIds"
@@ -191,22 +271,28 @@ function handleConfirm() {
           {{ item.title }}
         </span>
         <span class="checkpoint-meta">
-          {{ citationMetaType(item) }} · score {{ item.score.toFixed(3) }} · {{ item.file_path || item.path }}
+          {{ citationMetaType(item) }} · 搜索分数 {{ item.score.toFixed(3) }} · {{ item.file_path || item.path }}
+        </span>
+        <span v-if="isAgentCitation(item)" class="checkpoint-agent-assessment">
+          <el-tag size="small" :type="agentRelevanceType(item)" effect="light" title="Agent 对该引用与当前需求相关性的判断，与搜索分数分别展示">
+            Agent 相关性：{{ agentRelevanceLabel(item) }}
+          </el-tag>
+          <span class="checkpoint-agent-reason"><strong>选用理由：</strong>{{ agentSelectionReason(item) }}</span>
         </span>
         <span
           class="checkpoint-snippet"
           :class="{ expanded: expandedCitations.has(item.id) }"
         >
-          {{ item.snippet || item.content_excerpt }}
+          {{ expandedCitations.has(item.id) ? citationFullContent(item) : citationPreview(item) }}
         </span>
         <el-button
-          v-if="(item.snippet || item.content_excerpt || '').length >= 120"
+          v-if="citationCanExpand(item)"
           class="checkpoint-expand"
           link
           type="primary"
           @click.stop.prevent="toggleCitation(item.id)"
         >
-          {{ expandedCitations.has(item.id) ? '收起' : '展开全文' }}
+          {{ expandedCitations.has(item.id) ? '收起' : '展开完整片段' }}
         </el-button>
       </el-checkbox>
     </el-checkbox-group>
@@ -262,6 +348,23 @@ function handleConfirm() {
 
 .checkpoint-status-alert {
   margin: 10px 0 12px;
+}
+
+.checkpoint-source-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+
+.checkpoint-source-statuses-label {
+  color: var(--cg-text-muted);
+  font-size: 12px;
+}
+
+.checkpoint-source-tag {
+  max-width: 100%;
 }
 
 .checkpoint-alert-msg {
@@ -331,6 +434,24 @@ function handleConfirm() {
   font-size: 12px;
 }
 
+.checkpoint-agent-assessment {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border-radius: var(--cg-radius-sm);
+  background: var(--cg-surface-muted);
+}
+
+.checkpoint-agent-reason {
+  color: var(--cg-text-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
 .checkpoint-snippet {
   color: var(--cg-text-secondary);
   font-size: 12px;
@@ -344,8 +465,8 @@ function handleConfirm() {
 }
 
 .checkpoint-snippet.expanded {
-  display: -webkit-box;
-  -webkit-line-clamp: unset;
+  display: block;
+  white-space: pre-wrap;
   max-width: 720px;
   line-height: 1.7;
   word-break: break-word;

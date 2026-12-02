@@ -611,7 +611,7 @@ onUnmounted(() => {
         <el-button type="primary" :loading="acting" @click="onGenerate">生成</el-button>
       </template>
       <template v-else-if="task.status === 'generated'">
-        <el-button type="primary" :loading="acting" @click="onReview">评审</el-button>
+        <el-button type="primary" :loading="acting" @click="onReview">Agent 评审</el-button>
         <el-button :loading="acting" @click="onFinalize">终版</el-button>
       </template>
       <template v-else-if="task.status === 'reviewed'">
@@ -674,7 +674,7 @@ onUnmounted(() => {
           :events="events"
           :coverage="coverage"
           :citations="citations"
-          :citation-count="citations.length || task?.citation_count || 0"
+          :citation-count="citations.length"
           :project-id="task?.project_id ?? projectId"
           :latest-review="latestReview"
           :revisions="revisions"

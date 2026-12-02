@@ -179,7 +179,8 @@ def test_snapshot_immutable_hashes_and_per_point_citation_aliases(review_env):
     assert first.manifest["input_hash"] == second.manifest["input_hash"]
     aliases = json.loads(first.documents["citations.json"])["per_test_point_aliases"]
     assert aliases[0]["labels"]["[E1]"] == review_env["citations"][0]
-    assert aliases[1]["labels"]["[E1]"] == review_env["citations"][1]
+    assert aliases[1]["labels"]["[E2]"] == review_env["citations"][1]
+    assert json.loads(first.documents["citations.json"])["label_scope"] == "task"
     assert first.manifest["scope"]["selected_test_point_count"] == 1
     path = publish_snapshot(first, "a" * 32)
     with Session(get_engine()) as s:
@@ -506,11 +507,50 @@ def test_structured_agent_review_end_to_end_persists_compatible_six_fields(revie
     assert saved["issues"] == ["[严重] TC-001 / TP-001 / [E1]：步骤预期未验证回滚后的数组 items[0] 状态，请补充断言"]
 
 
+def test_subset_review_preserves_global_labels_from_bare_snapshot(review_env, monkeypatch):
+    """Deselection must not turn a valid global [E2] into local [E1]."""
+    from app.services.pipeline.context import _citations_for_point
+
+    selected_id = review_env["citations"][1]
+    with Session(get_engine()) as session:
+        retrieval = session.exec(select(TaskRetrievalCheckpoint)).one()
+        retrieval.selected_citation_ids_json = json.dumps([selected_id])
+        snapshot = json.loads(retrieval.retrieval_json)
+        snapshot["context"]["citations"][1]["label"] = "E2"
+        retrieval.retrieval_json = json.dumps(snapshot)
+        session.add(retrieval)
+        for link in session.exec(select(PointCitationRow)).all():
+            if link.citation_id != selected_id:
+                link.citation_id = selected_id
+                session.add(link)
+        session.commit()
+        point = session.exec(select(PointRow).where(PointRow.stable_key == "TP-001")).one()
+        generated_evidence = _citations_for_point(session, review_env["task"], point)
+        assert "[E2] 规则2" in generated_evidence
+        assert "[E1]" not in generated_evidence
+
+    data = capture_review_input(get_engine(), review_env["task"])
+    evidence = json.loads(data.documents["citations.json"])
+    assert [(item["id"], item["label"]) for item in evidence["citations"]] == [(selected_id, "[E2]")]
+    assert all(item["labels"] == {"[E2]": selected_id} for item in evidence["per_test_point_aliases"])
+    payload = {**PAYLOAD, "verdict": "revise", "issues": [{
+        "severity": "一般", "case_keys": ["TC-001"], "point_keys": ["TP-001"],
+        "citations": ["[E2]"], "message": "规则2的边界需要补充。",
+    }]}
+    state = install_dsh(monkeypatch, payload=payload)
+    assert execute(review_env).status == "reviewed"
+    assert state["prompts"] == 1
+    assert records(review_env)[1][0].status == "succeeded"
+
+
 def test_retry_after_invalid_result_clears_error_message(review_env, monkeypatch):
     install_dsh(monkeypatch, payload={**PAYLOAD, "issues": ["缺少严重前缀"]})
     failed = execute(review_env)
     assert failed.status == "failed"
-    assert failed.error_message == "Agent 评审未完成（invalid_result），请重试"
+    assert failed.error_message == "Agent 评审结果校验失败（invalid_result）：评审问题缺少严重程度前缀，请重试"
+    with Session(get_engine()) as session:
+        event = session.exec(select(TaskEvent).where(TaskEvent.task_id == review_env["task"]).order_by(TaskEvent.id.desc())).first()
+        assert json.loads(event.detail_json)["validation_error"] == "评审问题缺少严重程度前缀"
     install_dsh(monkeypatch)
     recovered = execute(review_env)
     assert recovered.status == "reviewed"

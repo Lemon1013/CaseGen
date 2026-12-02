@@ -5,7 +5,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { listModels, MODELS_UPDATED_EVENT, type ModelConfig } from '../api/models'
 import { listPrompts, type PromptTemplate } from '../api/prompts'
 import { createTask, generateTask, optimizeRequirement } from '../api/tasks'
-import { listCases, type TestCaseItem } from '../api/cases'
 import { importRequirementDoc, listRequirements, type RequirementItem } from '../api/requirements'
 import { useProjectStore } from '../projectStore'
 
@@ -14,16 +13,17 @@ const router = useRouter()
 const projects = useProjectStore()
 const submitting = ref(false)
 const optimizing = ref(false)
-const loadingReferences = ref(false)
 const models = ref<ModelConfig[]>([])
 const prompts = ref<PromptTemplate[]>([])
 const requirements = ref<RequirementItem[]>([])
-const referenceCases = ref<TestCaseItem[]>([])
-const selectedReferenceIds = ref<number[]>([])
-const referenceSearch = ref('')
-const referenceTab = ref('library')
-const questions = ref<string[]>([])
-const showQuestions = ref(false)
+type RequirementVersion = { title: string; description: string }
+const analysisDraft = ref<{
+  original: RequirementVersion
+  optimized: RequirementVersion
+  questions: Array<{ text: string; answer: string }>
+} | null>(null)
+const analysisDialogVisible = ref(false)
+const analysisInput = ref<RequirementVersion | null>(null)
 const knowledgeSourceCount = computed(() => projects.current.value?.knowledge_source_count ?? 0)
 const knowledgeSources = computed(() => projects.current.value?.knowledge_sources ?? [])
 
@@ -85,7 +85,7 @@ const form = reactive({
   prompt_template_id: null as number | null, auto_review: false,
   requirement_id: null as number | null,
   generation_granularity: 'standard' as GenerationGranularity,
-  test_dimensions: ['positive', 'negative', 'boundary'] as string[], reference_text: '',
+  test_dimensions: ['positive', 'negative', 'boundary'] as string[],
   source_filename: null as string | null,
 })
 const importingDoc = ref(false)
@@ -93,8 +93,6 @@ const docDragOver = ref(false)
 const docFileInput = ref<HTMLInputElement | null>(null)
 const importedAutoTitle = ref<string | null>(null)
 const MAX_IMPORT_CHARS = 20000
-const selectedCases = computed(() => referenceCases.value.filter((row) => selectedReferenceIds.value.includes(row.id)))
-const referenceChars = computed(() => selectedCases.value.reduce((n, row) => n + row.content_md.length, 0) + form.reference_text.length)
 const selectedGranularity = computed(() => granularityOptions.find((item) => item.value === form.generation_granularity) || granularityOptions[1])
 const dimensionSummary = computed(() => form.test_dimensions.map((value) => dimensionLabelMap.get(value) || value).join('、') || '未选择')
 const promptGroups = computed(() => {
@@ -128,14 +126,6 @@ function formatPromptOptionLabel(row: PromptTemplate) {
 
 function tags(text: string) { return text.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean).slice(0, 30) }
 
-async function searchReferences() {
-  loadingReferences.value = true
-  try {
-    referenceCases.value = await listCases({ keyword: referenceSearch.value, status: 'active' })
-  } catch (e) { ElMessage.error(`加载参考场景失败：${(e as Error).message}`) }
-  finally { loadingReferences.value = false }
-}
-
 async function loadOptions() {
   try {
     const [modelsRows, promptRows, reqRows] = await Promise.all([
@@ -153,7 +143,6 @@ async function loadOptions() {
       null
     form.prompt_template_id = defaultPrompt?.id ?? null
     requirements.value = reqRows
-    await searchReferences()
   } catch (e) { ElMessage.error(`加载选项失败：${(e as Error).message}`) }
 }
 
@@ -233,13 +222,42 @@ function clearImportedDoc() {
 
 async function optimize() {
   if (!form.title.trim() || !form.description.trim()) return ElMessage.warning('请先填写标题和需求描述')
+  if (optimizing.value) return
+  const original = { title: form.title, description: form.description }
   optimizing.value = true
   try {
-    const result = await optimizeRequirement({ title: form.title, description: form.description, focus_tags: tags(form.focusText), model_id: form.model_id })
-    form.title = result.title; form.description = result.description; questions.value = result.questions; showQuestions.value = true
-    ElMessage.success('已返回可编辑的需求优化建议')
+    const result = await optimizeRequirement({ ...original, focus_tags: tags(form.focusText), model_id: form.model_id })
+    analysisInput.value = original
+    analysisDraft.value = {
+      original: { ...original },
+      optimized: { title: result.title, description: result.description },
+      questions: result.questions.map((text) => ({ text, answer: '' })),
+    }
+    analysisDialogVisible.value = true
   } catch (e) { ElMessage.error(`需求优化失败：${(e as Error).message}`) }
   finally { optimizing.value = false }
+}
+
+const analysisVersions = [
+  { key: 'original', label: '原始需求', hint: '分析前的输入快照，可继续编辑。' },
+  { key: 'optimized', label: '优化后需求', hint: '请核对业务含义，按需修改后采用。' },
+] as const
+
+const analysisInputChanged = computed(() => analysisInput.value && (
+  form.title !== analysisInput.value.title || form.description !== analysisInput.value.description
+))
+
+function canAdopt(version: RequirementVersion) {
+  return Boolean(version.title.trim() && version.description.trim()) && version.title.length <= 120 && version.description.length <= MAX_IMPORT_CHARS
+}
+
+function adoptAnalysis(key: 'original' | 'optimized') {
+  const version = analysisDraft.value?.[key]
+  if (!version || !canAdopt(version)) return
+  form.title = version.title
+  form.description = version.description
+  analysisDialogVisible.value = false
+  ElMessage.success(key === 'original' ? '已采用原版，可继续编辑需求' : '已采用优化版，可继续编辑需求')
 }
 
 function goBackToTasks() {
@@ -249,7 +267,6 @@ function goBackToTasks() {
 async function submit() {
   if (!form.title.trim() || !form.description.trim()) return ElMessage.warning('请填写标题和需求描述')
   if (!form.test_dimensions.length) return ElMessage.warning('至少选择一个测试维度')
-  if (referenceChars.value > 30000) return ElMessage.warning('参考场景快照总长度不能超过 30000 字符')
   submitting.value = true
   try {
     const task = await createTask({
@@ -258,7 +275,7 @@ async function submit() {
       source_filename: form.requirement_id ? null : (form.source_filename || null),
       focus_tags: tags(form.focusText), model_id: form.model_id, prompt_template_id: form.prompt_template_id,
       auto_review: form.auto_review, wiki_space_id: projects.defaultWikiSpaceId.value ?? undefined, generation_granularity: form.generation_granularity,
-      test_dimensions: form.test_dimensions, reference_case_ids: selectedReferenceIds.value, reference_text: form.reference_text.trim(),
+      test_dimensions: form.test_dimensions,
     })
     await generateTask(task.id, { auto_review: form.auto_review }).catch((e) => ElMessage.warning(`启动生成失败：${(e as Error).message}`))
     await router.push({ path: `/tasks/${task.id}`, query: { ...route.query } })
@@ -293,14 +310,8 @@ onUnmounted(() => {
 
 <template>
   <div class="page workbench-page">
-    <div class="page-header">
-      <div>
-        <div class="back">
-          <el-button link type="primary" @click="goBackToTasks">← 返回场景生成</el-button>
-        </div>
-        <h1 class="page-title">新建场景设计</h1>
-        <p class="page-subtitle">需求 → 策略 → 参考场景 → 证据与测试点 → 测试场景</p>
-      </div>
+    <div class="back">
+      <el-button link type="primary" @click="goBackToTasks">← 返回场景生成</el-button>
     </div>
     <div class="step-rail">
       <div class="step-item active">
@@ -316,144 +327,207 @@ onUnmounted(() => {
         <small class="step-desc">生成、评审、终版和追溯</small>
       </div>
     </div>
-    <el-row :gutter="16">
-      <el-col :xs="24" :lg="15">
-        <el-card shadow="never" class="block"><template #header>需求输入与优化</template>
-          <el-form label-position="top" @submit.prevent>
-            <el-form-item label="已有需求">
-              <div class="requirement-field">
-                <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选" @change="selectRequirement"><el-option v-for="row in requirements" :key="row.id" :label="`#${row.id} · ${row.title}`" :value="row.id" /></el-select>
-                <el-alert
-                  v-if="form.requirement_id"
-                  class="requirement-overwrite-alert"
-                  type="warning"
-                  :closable="false"
-                  show-icon
-                  title="选择已有需求会覆盖已生成场景"
-                  description="终版时会按 case_key 更新该需求下已存在的测试场景，并记录操作日志。"
-                />
-              </div>
-            </el-form-item>
-            <el-form-item label="标题" required><el-input v-model="form.title" maxlength="120" show-word-limit /></el-form-item>
-            <el-form-item label="需求描述" required>
-              <div class="description-field">
-                <div class="description-toolbar">
-                  <span class="hint">支持 .md / .txt / .pdf / .docx，≤ 20MB</span>
-                  <el-button size="small" plain :loading="importingDoc" @click="pickImportFile">📄 从文档导入</el-button>
-                </div>
-                <div class="description-dropzone" :class="{ 'drag-over': docDragOver }" @dragover.prevent="docDragOver = true" @dragleave.prevent="docDragOver = false" @drop.prevent="onDropImport">
-                  <el-input v-model="form.description" type="textarea" :rows="8" maxlength="20000" show-word-limit />
-                  <div v-if="form.source_filename" class="source-file-row">
-                    <span class="hint">来源文件：{{ form.source_filename }}</span>
-                    <el-button link size="small" title="清除导入的文档及需求内容" @click="clearImportedDoc">清除</el-button>
-                  </div>
-                </div>
-              </div>
-              <input ref="docFileInput" class="import-file-input" type="file" accept=".md,.txt,.pdf,.docx" @change="onImportFileChange" />
-            </el-form-item>
-            <el-form-item label="关注标签"><el-input v-model="form.focusText" placeholder="多个标签用逗号或空格分隔" /></el-form-item>
-            <el-button type="primary" plain :loading="optimizing" @click="optimize">✦ 智能需求分析</el-button><span class="hint"> 返回结果可继续手动编辑，提交时才持久化。</span>
-          </el-form>
-          <el-alert v-if="showQuestions" class="questions" type="warning" :closable="false" title="待确认问题"><ul><li v-for="item in questions" :key="item">{{ item }}</li><li v-if="!questions.length">暂无</li></ul></el-alert>
-        </el-card>
-        <el-card shadow="never" class="block"><template #header>参考场景（可选）</template><p class="hint">仅参考格式、拆分粒度和表达风格，不作为业务事实。</p>
-          <el-tabs v-model="referenceTab"><el-tab-pane label="从场景库选择" name="library"><div class="reference-search"><el-input v-model="referenceSearch" placeholder="搜索场景" @keyup.enter="searchReferences" /><el-button :loading="loadingReferences" @click="searchReferences">搜索</el-button></div><el-checkbox-group v-model="selectedReferenceIds" class="reference-list"><el-checkbox v-for="row in referenceCases" :key="row.id" :value="row.id" class="reference-row"><span>{{ row.case_key }} · {{ row.title }}</span><small>{{ row.priority || 'P1' }} · {{ row.content_md.length }} 字符</small></el-checkbox></el-checkbox-group><el-empty v-if="!referenceCases.length && !loadingReferences" description="暂无可选场景" :image-size="50" /></el-tab-pane><el-tab-pane label="手动输入" name="manual"><el-input v-model="form.reference_text" type="textarea" :rows="8" maxlength="16000" show-word-limit /></el-tab-pane></el-tabs>
-          <div class="hint reference-total">已选 {{ selectedCases.length }} 条，快照 {{ referenceChars }} / 30000 字符</div>
-          <div class="tags"><el-tag v-for="row in selectedCases" :key="row.id" closable @close="selectedReferenceIds = selectedReferenceIds.filter((id) => id !== row.id)">{{ row.case_key }}</el-tag></div>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :lg="9">
-        <el-card shadow="never" class="block"><template #header>生成策略</template><el-form label-position="top">
-          <el-form-item label="生成粒度">
-            <div class="granularity-field">
-              <div class="granularity-options" role="group" aria-label="生成粒度">
-                <button
-                  v-for="item in granularityOptions"
-                  :key="item.value"
-                  type="button"
-                  class="granularity-card"
-                  :class="{ selected: form.generation_granularity === item.value }"
-                  :aria-pressed="form.generation_granularity === item.value"
-                  @click="form.generation_granularity = item.value"
-                >
-                  <div class="granularity-badge-row">
-                    <span class="granularity-pt-code">{{ item.badge }}</span>
-                    <span v-if="item.recommended" class="recommended-badge">推荐</span>
-                  </div>
-                  <div class="granularity-title-row">
-                    <strong>{{ item.label }}</strong>
-                  </div>
-                  <span class="granularity-amount">{{ item.amount }}</span>
-                  <span class="granularity-coverage">{{ item.coverage }}</span>
-                  <span class="granularity-suitable">{{ item.suitable }}</span>
-                </button>
-              </div>
-              <p class="granularity-guidance" aria-live="polite">
-                当前选择：{{ selectedGranularity.label }}（{{ selectedGranularity.amount }}）。{{ selectedGranularity.coverage }}；{{ selectedGranularity.suitable }}。覆盖方向仍由下方测试维度决定。
-              </p>
+    <div class="workbench-grid">
+      <el-card shadow="never" class="block requirement-card"><template #header>需求输入与优化</template>
+        <el-form class="requirement-form" label-position="top" @submit.prevent>
+          <el-form-item label="已有需求">
+            <div class="requirement-field">
+              <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选" @change="selectRequirement"><el-option v-for="row in requirements" :key="row.id" :label="`#${row.id} · ${row.title}`" :value="row.id" /></el-select>
+              <el-alert
+                v-if="form.requirement_id"
+                class="requirement-overwrite-alert"
+                type="warning"
+                :closable="false"
+                show-icon
+                title="选择已有需求会覆盖已生成场景"
+                description="终版时会按 case_key 更新该需求下已存在的测试场景，并记录操作日志。"
+              />
             </div>
           </el-form-item>
-          <el-form-item label="通用测试维度"><el-checkbox-group v-model="form.test_dimensions" class="dimensions"><el-checkbox v-for="item in dimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox></el-checkbox-group></el-form-item>
-          <el-form-item label="外部知识库">
-            <div v-if="knowledgeSourceCount > 0" class="knowledge-status-box knowledge-status-box--ready">
-              <span>当前项目已配置 <strong>{{ knowledgeSourceCount }}</strong> 个外部知识库，检索阶段将自动命中并注入引用：</span>
-              <div v-if="knowledgeSources.length" class="knowledge-source-tags">
-                <el-tag
-                  v-for="item in knowledgeSources"
-                  :key="item.id"
-                  size="small"
-                  type="success"
-                  effect="light"
-                >
-                  {{ formatKnowledgeSourceName(item) }}
-                </el-tag>
+          <el-form-item label="标题" required><el-input v-model="form.title" maxlength="120" show-word-limit /></el-form-item>
+          <el-form-item class="description-item" label="需求描述" required>
+            <div class="description-field">
+              <div class="description-toolbar">
+                <span class="hint">支持 .md / .txt / .pdf / .docx，≤ 20MB</span>
+                <el-button size="small" plain :loading="importingDoc" @click="pickImportFile">📄 从文档导入</el-button>
+              </div>
+              <div class="description-dropzone" :class="{ 'drag-over': docDragOver }" @dragover.prevent="docDragOver = true" @dragleave.prevent="docDragOver = false" @drop.prevent="onDropImport">
+                <el-input v-model="form.description" type="textarea" :rows="10" maxlength="20000" show-word-limit />
+                <div v-if="form.source_filename" class="source-file-row">
+                  <span class="hint">来源文件：{{ form.source_filename }}</span>
+                  <el-button link size="small" title="清除导入的文档及需求内容" @click="clearImportedDoc">清除</el-button>
+                </div>
               </div>
             </div>
-            <el-alert
-              v-else
-              type="info"
-              :closable="false"
-              show-icon
-              title="当前项目尚未配置外部知识库，可联系管理员在项目管理中添加；仍可纯需求继续生成"
-            />
+            <input ref="docFileInput" class="import-file-input" type="file" accept=".md,.txt,.pdf,.docx" @change="onImportFileChange" />
           </el-form-item>
-          <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
-          <el-form-item label="生成 Prompt">
-            <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%">
-              <el-option-group
-                v-for="group in promptGroups"
-                :key="group.key"
-                :label="group.label"
+          <el-form-item label="关注标签"><el-input v-model="form.focusText" placeholder="多个标签用逗号或空格分隔" /></el-form-item>
+          <div class="optimize-actions">
+            <el-button type="primary" plain :loading="optimizing" @click="optimize">✦ 智能需求分析</el-button>
+            <el-button v-if="analysisDraft" link type="primary" :disabled="optimizing" @click="analysisDialogVisible = true">查看上次分析</el-button>
+            <span class="hint">对比并编辑建议，确认采用后再替换需求。</span>
+          </div>
+        </el-form>
+      </el-card>
+      <el-card shadow="never" class="block strategy-card"><template #header>生成策略</template><el-form label-position="top">
+        <el-form-item label="生成粒度">
+          <div class="granularity-field">
+            <div class="granularity-options" role="group" aria-label="生成粒度">
+              <button
+                v-for="item in granularityOptions"
+                :key="item.value"
+                type="button"
+                class="granularity-card"
+                :class="{ selected: form.generation_granularity === item.value }"
+                :aria-pressed="form.generation_granularity === item.value"
+                @click="form.generation_granularity = item.value"
               >
-                <el-option
-                  v-for="row in group.items"
-                  :key="row.id"
-                  :label="formatPromptOptionLabel(row)"
-                  :value="row.id"
-                >
-                  <div class="prompt-option-row">
-                    <span class="prompt-option-name">
-                      {{ row.name }} <small class="prompt-option-ver">v{{ row.version }}</small>
-                    </span>
-                    <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
-                      @{{ row.owner_username }}
-                    </span>
-                  </div>
-                </el-option>
-              </el-option-group>
-            </el-select>
-          </el-form-item>
-          <el-form-item label="生成后自动评审"><el-switch v-model="form.auto_review" /></el-form-item>
-        </el-form></el-card>
-        <el-card shadow="never" class="block"><template #header>提交摘要</template><el-descriptions :column="1" border size="small"><el-descriptions-item label="粒度">{{ selectedGranularity.label }}</el-descriptions-item><el-descriptions-item label="维度">{{ dimensionSummary }}</el-descriptions-item><el-descriptions-item label="参考">{{ selectedCases.length }} 条库内 + {{ form.reference_text.trim() ? '手动输入' : '无手动输入' }}</el-descriptions-item><el-descriptions-item label="流程">检索确认 → 测试点确认 → 测试场景</el-descriptions-item></el-descriptions><el-button class="submit" type="primary" size="large" :loading="submitting" @click="submit">创建场景设计任务并启动检索 →</el-button></el-card>
-      </el-col>
-    </el-row>
+                <div class="granularity-badge-row">
+                  <span class="granularity-pt-code">{{ item.badge }}</span>
+                  <span v-if="item.recommended" class="recommended-badge">推荐</span>
+                </div>
+                <div class="granularity-title-row">
+                  <strong>{{ item.label }}</strong>
+                </div>
+                <span class="granularity-amount">{{ item.amount }}</span>
+                <span class="granularity-coverage">{{ item.coverage }}</span>
+              </button>
+            </div>
+            <p class="granularity-guidance" aria-live="polite">
+              {{ selectedGranularity.coverage }}；{{ selectedGranularity.suitable }}。
+            </p>
+          </div>
+        </el-form-item>
+        <el-form-item label="通用测试维度"><el-checkbox-group v-model="form.test_dimensions" class="dimensions"><el-checkbox v-for="item in dimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox></el-checkbox-group></el-form-item>
+        <el-form-item label="外部知识库">
+          <div v-if="knowledgeSourceCount > 0" class="knowledge-status-box knowledge-status-box--ready">
+            <span>当前项目已配置 <strong>{{ knowledgeSourceCount }}</strong> 个外部知识库，检索阶段将自动命中并注入引用：</span>
+            <div v-if="knowledgeSources.length" class="knowledge-source-tags">
+              <el-tag
+                v-for="item in knowledgeSources"
+                :key="item.id"
+                size="small"
+                type="success"
+                effect="light"
+              >
+                {{ formatKnowledgeSourceName(item) }}
+              </el-tag>
+            </div>
+          </div>
+          <el-alert
+            v-else
+            type="info"
+            :closable="false"
+            show-icon
+            title="当前项目尚未配置外部知识库，可联系管理员在项目管理中添加；仍可纯需求继续生成"
+          />
+        </el-form-item>
+        <div class="strategy-model-fields">
+        <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
+        <el-form-item label="生成 Prompt">
+          <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%">
+            <el-option-group
+              v-for="group in promptGroups"
+              :key="group.key"
+              :label="group.label"
+            >
+              <el-option
+                v-for="row in group.items"
+                :key="row.id"
+                :label="formatPromptOptionLabel(row)"
+                :value="row.id"
+              >
+                <div class="prompt-option-row">
+                  <span class="prompt-option-name">
+                    {{ row.name }} <small class="prompt-option-ver">v{{ row.version }}</small>
+                  </span>
+                  <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
+                    @{{ row.owner_username }}
+                  </span>
+                </div>
+              </el-option>
+            </el-option-group>
+          </el-select>
+        </el-form-item>
+        </div>
+        <div class="auto-review-row">
+          <label for="auto-review">生成后自动评审</label>
+          <el-switch id="auto-review" v-model="form.auto_review" />
+        </div>
+      </el-form></el-card>
+    </div>
+    <div class="submit-bar">
+      <div class="submit-summary">
+        <div class="summary-selection">
+          <strong>提交摘要</strong>
+          <span>{{ selectedGranularity.label }}粒度</span>
+          <span>{{ dimensionSummary }}</span>
+        </div>
+        <p>检索确认 → 测试点确认 → 测试场景</p>
+      </div>
+      <el-button class="submit" type="primary" size="large" :loading="submitting" @click="submit">创建场景设计任务并启动检索 →</el-button>
+    </div>
+    <el-dialog
+      v-model="analysisDialogVisible"
+      title="智能需求分析 · 对比与确认"
+      width="min(1200px, 94vw)"
+      top="5vh"
+      class="requirement-analysis-dialog"
+      :close-on-click-modal="false"
+    >
+      <template v-if="analysisDraft">
+        <p class="analysis-intro">原版和优化版均可编辑。采用后将替换标题和需求描述，可继续编辑。</p>
+        <el-alert v-if="analysisInputChanged" class="analysis-change-alert" type="warning" :closable="false" show-icon title="页面需求已与本次分析前的输入不同，采用时将替换为下方选定版本，请先核对。" />
+        <div class="analysis-comparison">
+          <section v-for="version in analysisVersions" :key="version.key" class="analysis-version" :class="{ 'analysis-version--optimized': version.key === 'optimized' }" :aria-label="version.label">
+            <h3>{{ version.label }}</h3>
+            <p class="hint">{{ version.hint }}</p>
+            <el-form label-position="top" @submit.prevent>
+              <el-form-item label="标题" required>
+                <el-input v-model="analysisDraft[version.key].title" :aria-label="`${version.label}标题`" maxlength="120" show-word-limit />
+              </el-form-item>
+              <el-form-item label="需求描述" required>
+                <el-input v-model="analysisDraft[version.key].description" :aria-label="`${version.label}描述`" type="textarea" :rows="12" maxlength="20000" show-word-limit />
+              </el-form-item>
+            </el-form>
+            <p v-if="!canAdopt(analysisDraft[version.key])" class="analysis-validation" role="status">标题和需求描述不能为空，标题限 120 字，描述限 20000 字。</p>
+          </section>
+        </div>
+        <section class="analysis-questions" aria-label="待确认问题">
+          <h3>待确认问题 <span class="hint">{{ analysisDraft.questions.length }} 项</span></h3>
+          <p class="hint">问题与补充说明均可编辑。请将确认的信息补充到上方需采用的需求中；此处问答不会自动写入需求，未确认内容也不会被当作业务规则。</p>
+          <div v-for="(question, index) in analysisDraft.questions" :key="index" class="analysis-question">
+            <label :for="`analysis-question-${index}`">问题 {{ index + 1 }}</label>
+            <el-input :id="`analysis-question-${index}`" v-model="question.text" type="textarea" :rows="2" :aria-label="`待确认问题 ${index + 1}`" />
+            <el-input v-model="question.answer" type="textarea" :rows="2" :aria-label="`问题 ${index + 1} 的补充说明`" placeholder="填写已确认的信息或补充说明（可选）" />
+          </div>
+          <p v-if="!analysisDraft.questions.length" class="hint">本次分析没有提出待确认问题，仍请核对需求内容。</p>
+        </section>
+      </template>
+      <template #footer>
+        <div class="analysis-footer">
+          <span class="hint">关闭后可通过“查看上次分析”继续编辑；离开页面后不保留。</span>
+          <div class="analysis-footer-actions">
+            <el-button @click="analysisDialogVisible = false">取消</el-button>
+            <el-button :disabled="!analysisDraft || !canAdopt(analysisDraft.original)" @click="adoptAnalysis('original')">采用原版</el-button>
+            <el-button type="primary" :disabled="!analysisDraft || !canAdopt(analysisDraft.optimized)" @click="adoptAnalysis('optimized')">采用优化版</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .back {
-  margin-bottom: 4px;
+  margin-bottom: 14px;
+}
+
+.workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 16px;
 }
 
 .step-rail {
@@ -464,7 +538,7 @@ onUnmounted(() => {
 }
 
 .step-item {
-  padding: 14px 16px;
+  padding: 10px 14px;
   border: 1px solid #e4e4e7;
   border-left: 3px solid #e4e4e7;
   border-radius: var(--cg-radius-sm);
@@ -502,8 +576,65 @@ small,
 }
 
 .block {
-  margin-bottom: 16px;
+  min-width: 0;
   border-radius: var(--cg-radius) !important;
+}
+
+.requirement-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.requirement-card :deep(.el-card__body) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.requirement-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.description-item {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.description-item :deep(.el-form-item__content) {
+  align-items: stretch;
+  flex: 1;
+}
+
+.optimize-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.strategy-card :deep(.el-form-item) {
+  margin-bottom: 16px;
+}
+
+.strategy-model-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.auto-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--cg-radius-sm);
+  background: var(--cg-surface-muted);
+  font-size: 14px;
+  color: var(--cg-text-secondary);
 }
 
 .requirement-field {
@@ -514,16 +645,114 @@ small,
   margin-top: 8px;
 }
 
-.questions {
-  margin-top: 14px;
+.analysis-intro {
+  margin: 0 0 16px;
+  color: var(--cg-text-secondary);
 }
 
-.questions ul {
-  margin: 0;
-  padding-left: 18px;
+.analysis-change-alert {
+  margin-bottom: 16px;
+}
+
+.analysis-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.analysis-version {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--cg-border);
+  border-radius: var(--cg-radius-sm);
+}
+
+.analysis-version--optimized {
+  border-color: #a7f3d0;
+  background: #f0fdf9;
+}
+
+.analysis-version h3,
+.analysis-questions h3 {
+  margin: 0 0 8px;
+  color: var(--cg-text);
+  font-size: 15px;
+}
+
+.analysis-version > .hint {
+  margin: 0 0 16px;
+}
+
+.analysis-version :deep(.el-form-item:last-child) {
+  margin-bottom: 0;
+}
+
+.analysis-validation {
+  margin: 10px 0 0;
+  color: var(--el-color-danger);
+  font-size: 12px;
+}
+
+.analysis-questions {
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid #fed7aa;
+  border-radius: var(--cg-radius-sm);
+  background: #fffbeb;
+}
+
+.analysis-questions > .hint {
+  line-height: 1.6;
+}
+
+.analysis-question {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.analysis-question label {
+  font-size: 13px;
+  color: var(--cg-text-secondary);
+}
+
+.analysis-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.analysis-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.analysis-footer-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+:global(.requirement-analysis-dialog .el-dialog__body) {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+@media (max-width: 800px) {
+  .analysis-comparison {
+    grid-template-columns: 1fr;
+  }
+}
+
+.analysis-questions h3 .hint {
+  margin-left: 8px;
 }
 
 .description-field {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   width: 100%;
 }
 
@@ -536,10 +765,22 @@ small,
 }
 
 .description-dropzone {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   width: 100%;
   border: 1px dashed transparent;
   border-radius: var(--cg-radius-sm);
   transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.description-dropzone :deep(.el-textarea) {
+  flex: 1;
+}
+
+.description-dropzone :deep(.el-textarea__inner) {
+  height: 100%;
+  min-height: 220px;
 }
 
 .description-dropzone.drag-over {
@@ -559,57 +800,6 @@ small,
   display: none;
 }
 
-.reference-search {
-  display: flex;
-  gap: 8px;
-}
-
-.reference-search .el-input {
-  flex: 1;
-}
-
-.reference-list {
-  display: grid;
-  gap: 10px;
-  max-height: 300px;
-  overflow: auto;
-  margin-top: 12px;
-}
-
-.reference-row {
-  height: auto;
-  padding: 10px 12px;
-  border: 1px solid var(--cg-border);
-  border-radius: var(--cg-radius-sm);
-  white-space: normal;
-}
-
-.reference-row :deep(.el-checkbox__label) {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  white-space: normal;
-}
-
-.reference-row :deep(.el-checkbox__label span) {
-  line-height: 1.5;
-}
-
-.reference-row :deep(.el-checkbox__label small) {
-  line-height: 1.4;
-}
-
-.reference-total {
-  margin-top: 10px;
-}
-
-.tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
 .granularity-field {
   width: 100%;
 }
@@ -624,8 +814,8 @@ small,
 .granularity-card {
   display: flex;
   min-width: 0;
-  min-height: 198px;
-  padding: 14px;
+  min-height: 150px;
+  padding: 12px;
   flex-direction: column;
   appearance: none;
   border: 1px solid #e4e4e7;
@@ -698,18 +888,11 @@ small,
   line-height: 1.5;
 }
 
-.granularity-coverage,
-.granularity-suitable {
+.granularity-coverage {
   margin-top: 8px;
   color: var(--el-text-color-regular);
   font-size: 12px;
   line-height: 1.55;
-}
-
-.granularity-suitable {
-  margin-top: auto;
-  padding-top: 10px;
-  color: var(--cg-text-muted);
 }
 
 .granularity-guidance {
@@ -721,7 +904,13 @@ small,
 
 .dimensions {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+}
+
+.dimensions :deep(.el-checkbox) {
+  min-width: 0;
+  margin-right: 0;
 }
 
 .knowledge-status-box {
@@ -776,29 +965,106 @@ small,
   color: var(--cg-text-muted);
 }
 
-.submit {
-  width: 100%;
+.submit-bar {
+  position: sticky;
+  z-index: 5;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   margin-top: 16px;
+  padding: 14px 20px;
+  border: 1px solid var(--cg-border);
+  border-radius: var(--cg-radius);
+  background: var(--cg-surface);
+  box-shadow: 0 -4px 16px rgba(24, 24, 27, 0.04);
 }
 
-@media (max-width: 900px) {
-  .step-rail {
+.summary-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 13px;
+  color: var(--cg-text-secondary);
+}
+
+.summary-selection strong {
+  color: var(--cg-text);
+}
+
+.submit-summary p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--cg-text-muted);
+}
+
+.submit {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1200px) {
+  .workbench-grid {
     grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 640px) {
-  .granularity-options {
+  .step-rail {
     grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .step-desc {
+    display: none;
+  }
+
+  .step-item {
+    padding: 8px 12px;
+  }
+
+  .strategy-model-fields {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .granularity-options {
+    gap: 6px;
   }
 
   .granularity-card {
     min-height: auto;
+    padding: 8px;
   }
 
-  .granularity-suitable {
-    margin-top: 8px;
-    padding-top: 0;
+  .granularity-pt-code,
+  .granularity-coverage,
+  .recommended-badge {
+    display: none;
+  }
+
+  .granularity-badge-row {
+    margin-bottom: 0;
+  }
+
+  .granularity-title-row {
+    font-size: 14px;
+  }
+
+  .granularity-amount {
+    font-size: 12px;
+  }
+
+  .submit-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .submit {
+    width: 100%;
   }
 }
 </style>
