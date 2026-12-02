@@ -219,6 +219,8 @@ mkdir -p "${DSH_OUT}/dist"
 # 4a. casegen-review (自包含)
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-review" "${DSH_OUT}/casegen-review"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-review-tool-restrict" "${DSH_OUT}/casegen-review-tool-restrict"
+cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-retrieval" "${DSH_OUT}/casegen-retrieval"
+cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-retrieval-tool-restrict" "${DSH_OUT}/casegen-retrieval-tool-restrict"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict" "${DSH_OUT}/casegen-tool-restrict"
 
 # 4b. casegen-testcase (打包为自包含 bundle：内嵌 tool-restrict 与 skills，去除本机绝对路径)
@@ -287,11 +289,14 @@ chmod +x \
 # 4c. 生成 .tgz 离线插件包
 (cd "${DSH_OUT}/casegen-testcase" && npm pack --silent --pack-destination "${DSH_OUT}/dist")
 (cd "${DSH_OUT}/casegen-review" && npm pack --silent --pack-destination "${DSH_OUT}/dist")
+(cd "${DSH_OUT}/casegen-retrieval" && npm pack --silent --pack-destination "${DSH_OUT}/dist")
 (cd "${DSH_OUT}/casegen-tool-restrict" && npm pack --silent --pack-destination "${DSH_OUT}/dist")
 
 if [[ "${SKIP_SELFTEST}" != "true" ]]; then
   node "${DSH_OUT}/casegen-tool-restrict/selftest.mjs"
   node "${DSH_OUT}/casegen-review-tool-restrict/selftest.mjs"
+  node "${DSH_OUT}/casegen-retrieval-tool-restrict/selftest.mjs"
+  node "${DSH_OUT}/casegen-retrieval-tool-restrict/scope-selftest.mjs"
 fi
 
 # 5. 打包前一致性与敏感文件检查
@@ -318,8 +323,14 @@ required = [
     "dsh-plugins/casegen-review/package.json",
     "dsh-plugins/casegen-review/cordis.patch.yml",
     "dsh-plugins/casegen-review/review-tool-restrict.mjs",
+    "dsh-plugins/casegen-retrieval/package.json",
+    "dsh-plugins/casegen-retrieval/cordis.patch.yml",
+    "dsh-plugins/casegen-retrieval/retrieval-tool-restrict.mjs",
+    "dsh-plugins/casegen-retrieval/retrieval-scope.mjs",
+    "dsh-plugins/casegen-retrieval-tool-restrict/scope-selftest.mjs",
     "dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.0.0.tgz",
     "dsh-plugins/dist/local-dsh-casegen-review-preset-1.0.0.tgz",
+    "dsh-plugins/dist/local-dsh-casegen-retrieval-preset-1.1.0.tgz",
     "dsh-plugins/dist/local-dsh-casegen-tool-restrict-1.0.0.tgz",
 ]
 for rel in required:

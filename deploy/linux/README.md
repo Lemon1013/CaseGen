@@ -17,8 +17,10 @@ CaseGen/
 ├── dsh-plugins/                 # 【独立目录】DSH 插件包、自测脚本、.tgz 归档与安装脚本
 │   ├── casegen-testcase/
 │   ├── casegen-review/
+│   ├── casegen-retrieval/
 │   ├── casegen-tool-restrict/
 │   ├── casegen-review-tool-restrict/
+│   ├── casegen-retrieval-tool-restrict/
 │   ├── dist/*.tgz
 │   ├── install-dsh-plugins.sh
 │   └── README.md
@@ -90,7 +92,9 @@ DSH 插件已单独整理在包顶层的 `dsh-plugins/` 独立目录中，详见
 ./dsh-plugins/install-dsh-plugins.sh --profile web
 ```
 
-如使用 DSH Electron（`desktop` profile），请在 Electron 插件管理中安装 `dsh-plugins/dist/` 下的两个 `.tgz` 包（或对应的解压目录）。
+如使用 DSH Electron（`desktop` profile），请在 Electron 插件管理中安装生成、评审和检索三个 preset 的 `.tgz` 包（或对应的解压目录）。
+
+启用 Agent 检索还需设置 `RETRIEVAL_EXECUTOR=dsh`、`RETRIEVAL_AGENT_PRESET=casegen-retrieval`、`RETRIEVAL_AGENT_MAX_TOOL_CALLS=24`，并在同一个 DSH profile 配置知识库 MCP。WeKnora 源可通过 `mcp_server_name` 匹配注册的 MCP 服务名；每次任务会注入当前项目绑定的知识库 ID。范围守卫要求 CaseGen 与 DSH 共享同一绝对路径的工作目录，不支持仅能通过网络访问、工作区路径不共享的部署方式。
 
 ## 本地重新打包
 
