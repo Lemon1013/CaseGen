@@ -44,3 +44,13 @@
 默认仍采用标准接口检索；开启 Agent 检索需配置 `RETRIEVAL_EXECUTOR=dsh` 和 `casegen-retrieval` preset，并注册知识源对应的 MCP。CaseGen 与 DSH 必须共享工作目录的绝对路径。旧检索 preset 没有范围守卫确认时，WeKnora 检索会拒绝继续，需要更新 preset 后创建新会话。
 
 本次不自动重跑既有任务，不改写历史评审结论或候选证据；新逻辑用于后续执行，已确认任务的引用展示按保存的选择更新。
+
+## UI 验证截图
+
+以下截图使用实际 Vue 页面/组件和模拟响应生成，所有内容均为演示数据，没有读取业务任务或调用真实模型。
+
+![需求工作台布局（模拟数据）](assets/2026-12-02-workbench-mock.png)
+
+![需求分析确认弹窗（模拟数据）](assets/2026-12-02-analysis-dialog-mock.png)
+
+![检索结果、相关性与完整片段（模拟数据）](assets/2026-12-02-retrieval-confirm-mock.png)
