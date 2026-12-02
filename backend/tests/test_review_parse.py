@@ -1,4 +1,8 @@
-from app.services.review_parse import parse_review_payload
+import json
+
+import pytest
+
+from app.services.review_parse import parse_review_payload, validate_agent_review_payload
 
 
 def test_parse_pure_json():
@@ -85,3 +89,35 @@ def test_serious_issue_with_spaces_or_fullwidth_brackets_blocks_ready_for_final(
             '"ready_for_final": true}'
         )
         assert data["ready_for_final"] is False
+
+
+@pytest.mark.parametrize("allowed_label", ["E5", "[E5]", " e5 "])
+@pytest.mark.parametrize("returned_label", ["E5", "[E5]", " [e5] "])
+def test_agent_review_canonicalizes_both_allowed_and_returned_citation_labels(allowed_label, returned_label):
+    payload = {
+        "score": 79, "verdict": "revise", "ready_for_final": False,
+        "issues": [{"severity": "一般", "message": "补充边界验证。", "citations": [returned_label]}],
+        "missing_scenarios": [{"message": "补充异常分支。", "citations": [returned_label]}],
+        "prompt_improvement_hints": [],
+    }
+    result = validate_agent_review_payload(
+        json.dumps(payload), threshold=80, case_keys=set(), point_keys=set(), citation_labels={allowed_label},
+    )
+    assert result["issues"] == ["[一般] [E5]：补充边界验证。"]
+    assert result["missing_scenarios"] == ["[E5]：补充异常分支。"]
+    payload["issues"][0]["citations"] = ["[E999]"]
+    with pytest.raises(ValueError, match="材料之外的证据编号"):
+        validate_agent_review_payload(
+            json.dumps(payload), threshold=80, case_keys=set(), point_keys=set(), citation_labels={allowed_label},
+        )
+
+
+def test_legacy_review_accepts_bracketed_references_to_bare_snapshot_labels():
+    result = validate_agent_review_payload(
+        json.dumps({
+            "score": 79, "verdict": "revise", "ready_for_final": False,
+            "issues": ["[一般] 对照 [E5] 补充边界验证。"], "missing_scenarios": [],
+            "prompt_improvement_hints": [],
+        }), threshold=80, case_keys=set(), point_keys=set(), citation_labels={"E5"},
+    )
+    assert result["issues"] == ["[一般] 对照 [E5] 补充边界验证。"]
