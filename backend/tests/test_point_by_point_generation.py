@@ -318,7 +318,6 @@ def test_point_by_point_fallback_order_linking(tmp_app_data, monkeypatch):
     with Session(get_engine()) as session:
         gen_task = run_generate(session, task_id, chat_fn=mock_chat)
         assert gen_task.status == "generated"
-
         links = session.exec(select(DraftTestPointLink)).all()
         matching = [l for l in links if l.case_key == "TC-101"]
         assert len(matching) == 1
@@ -329,3 +328,127 @@ def test_point_by_point_fallback_order_linking(tmp_app_data, monkeypatch):
     p_with_c = resp.json()[0]["points_with_cases"]
     assert len(p_with_c) == 1
     assert p_with_c[0]["cases"][0]["case_key"] == "TC-101"
+
+
+def test_prior_scenario_summaries_injected_and_dropped_on_lean_fallback(tmp_app_data):
+    """Subsequent points receive compact prior scenario summaries; lean fallback drops them."""
+    from app.services.llm import LLMError
+
+    client = TestClient(create_app())
+    mid = _create_model(client)
+
+    with Session(get_engine()) as session:
+        req = Requirement(title="集合竞价需求", description="验证集合竞价定价与时间优先")
+        session.add(req)
+        session.commit()
+        session.refresh(req)
+
+        task = GenerationTask(
+            requirement_id=req.id,
+            status="generating",
+            model_id=mid,
+        )
+        session.add(task)
+        session.commit()
+        session.refresh(task)
+        task_id = int(task.id)
+
+        rc = TaskRetrievalCheckpoint(
+            task_id=task_id,
+            attempt=1,
+            status="confirmed",
+            query="集合竞价",
+            retrieval_json=json.dumps({"context": {"citations": [], "wiki_hits": [], "source_hits": []}}),
+            selected_citation_ids_json="[]",
+        )
+        session.add(rc)
+        session.commit()
+        session.refresh(rc)
+
+        tpc = TaskTestPointCheckpoint(
+            task_id=task_id,
+            retrieval_checkpoint_id=rc.id,
+            attempt=1,
+            status="confirmed",
+            version=1,
+        )
+        session.add(tpc)
+        session.commit()
+        session.refresh(tpc)
+
+        for idx, (key, title, goal) in enumerate(
+            [
+                ("TP-001", "最大成交量定价", "验证唯一最大成交量价位成交"),
+                ("TP-002", "并列最小未成交量取中间价", "验证并列候选价取中间价"),
+            ]
+        ):
+            session.add(
+                TestPoint(
+                    task_id=task_id,
+                    checkpoint_id=tpc.id,
+                    stable_key=key,
+                    title=title,
+                    verification_goal=goal,
+                    dimension="positive",
+                    priority="P0",
+                    sort_order=idx,
+                    is_selected=True,
+                    is_excluded=False,
+                )
+            )
+        session.commit()
+
+    captured_user_prompts: list[str] = []
+    tp2_calls = 0
+
+    def mock_chat(**kwargs):
+        nonlocal tp2_calls
+        user_content = next(
+            (m["content"] for m in kwargs.get("messages", []) if m.get("role") == "user"),
+            "",
+        )
+        captured_user_prompts.append(user_content)
+        if "TP-001" in user_content and "# 目标测试点 [1/2]" in user_content:
+            return (
+                "## TC-001-01 唯一最大成交量价位统一成交\n"
+                "- 优先级：P0\n"
+                "- 类型：positive\n"
+                "- 关联测试点：TP-001\n"
+                "- 验证目标：验证唯一最大成交量价位作为统一成交价\n\n"
+                "### 前置状态\n- 存在唯一最大成交量价位\n"
+            )
+        tp2_calls += 1
+        if tp2_calls == 1:
+            raise LLMError("Simulated transient failure to trigger lean fallback")
+        return (
+            "## TC-002-01 并列候选价取中间价成交\n"
+            "- 优先级：P0\n"
+            "- 类型：positive\n"
+            "- 关联测试点：TP-002\n"
+            "- 验证目标：验证并列候选价取中间价\n\n"
+            "### 前置状态\n- 存在两并列候选价\n"
+        )
+
+    with Session(get_engine()) as session:
+        gen_task = run_generate(session, task_id, chat_fn=mock_chat)
+        assert gen_task.status == "generated"
+
+    # Call 1: TP-001 has no prior summaries
+    assert len(captured_user_prompts) == 3
+    assert "# 前序测试点已生成场景摘要" not in captured_user_prompts[0]
+    # Call 2: TP-002 primary call receives TP-001 summary
+    assert "# 前序测试点已生成场景摘要" in captured_user_prompts[1]
+    assert "- TC-001-01 唯一最大成交量价位统一成交：验证唯一最大成交量价位作为统一成交价" in captured_user_prompts[1]
+    # Call 3: TP-002 lean fallback drops prior summaries
+    assert "# 前序测试点已生成场景摘要" not in captured_user_prompts[2]
+
+
+def test_format_prior_scenario_summaries_respects_budget():
+    from app.services.pipeline.context import _format_prior_scenario_summaries
+
+    lines = [f"- [TP-001] TC-001-{i:02d} 场景标题{i}：" + ("测试目标" * 10) for i in range(1, 20)]
+    formatted = _format_prior_scenario_summaries(lines, max_chars=200)
+    assert len(formatted) < len(lines)
+    assert formatted[-1].startswith("- …（更多前序场景已省略")
+    # Budget excluding ellipsis footer must not exceed max_chars
+    assert len("\n".join(formatted[:-1])) <= 200

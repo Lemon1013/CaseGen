@@ -28,7 +28,7 @@ DEFAULT_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "default_prompts"
 
 # Bump this only when the bundled prompt contract changes. Recognized v1 hashes
 # let existing installations upgrade without replacing a user-created prompt.
-BUNDLED_PROMPT_VERSION = 13
+BUNDLED_PROMPT_VERSION = 14
 _LEGACY_DEFAULT_HASHES: dict[str, frozenset[str]] = {
     "generate": frozenset(
         {
@@ -52,6 +52,7 @@ _LEGACY_DEFAULT_HASHES: dict[str, frozenset[str]] = {
         {
             "109697d4cf72d2390c16b802abcc5c157777910f0594264497e162d4c66f4ba3",
             "1928614b861d05739d8e20efbec54de40fc85d0f8b40c5fcff8ab4327ee14fa0",
+            "3a320cb1ce99d2a465d7beb73387db627c2f9d4a7d488cfedc7c9f9a6cbd1b70",
         }
     ),
     "optimize": frozenset(
