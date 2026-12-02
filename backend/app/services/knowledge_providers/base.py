@@ -99,12 +99,28 @@ class SourceWarning(BaseModel):
     message: str = ""
 
 
+SourceExecutionMode = Literal["agent_mcp", "provider_api"]
+SourceStatusValue = Literal["succeeded", "no_hits", "failed", "fallback_api"]
+
+
+class SourceRetrievalStatus(BaseModel):
+    source_id: Optional[int] = None
+    source_name: str = ""
+    provider_type: str = ""
+    mode: SourceExecutionMode = "provider_api"
+    status: SourceStatusValue = "succeeded"
+    hit_count: int = 0
+    warning_category: str = ""
+    message: str = ""
+
+
 class ProjectKnowledgeSearchResult(BaseModel):
     configured: bool = False
     empty_reason: Literal["none", "not_configured", "no_hits", "all_sources_failed"] = "not_configured"
     message: str = ""
     hits: list[KnowledgeHit] = Field(default_factory=list)
     warnings: list[SourceWarning] = Field(default_factory=list)
+    source_statuses: list[SourceRetrievalStatus] = Field(default_factory=list)
     agent_metadata: dict[str, Any] = Field(default_factory=dict)
 
 

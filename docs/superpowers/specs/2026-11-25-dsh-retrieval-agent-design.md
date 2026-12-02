@@ -88,7 +88,7 @@ flowchart TD
 | `RETRIEVAL_AGENT_PRESET` | `casegen-retrieval` | 检索专用 DSH preset 的 ID |
 | `RETRIEVAL_AGENT_MODEL` | 空字符串 | DSH 的 `provider/model`；空值按评审 Agent 同款逻辑捕获 DSH 默认模型及 `reasoningEffort` |
 | `RETRIEVAL_AGENT_TIMEOUT_SEC` | `300` | 获得执行槽位后，会话创建、多轮检索与结果输出的总墙钟时间预算 |
-| `RETRIEVAL_AGENT_MAX_TOOL_CALLS` | `12` | 单次检索允许的最大 MCP 工具调用总次数（防止死循环或过度发散） |
+| `RETRIEVAL_AGENT_MAX_TOOL_CALLS` | `24` | 单次检索允许的最大 MCP 工具调用总次数（防止死循环或过度发散） |
 | `RETRIEVAL_AGENT_MAX_CITATIONS` | `15` | 最终允许保留的最大候选引用条数（仍受 `MAX_CONTEXT_CHARS` 约束） |
 | `RETRIEVAL_AGENT_FALLBACK_TO_STANDARD` | `false` | 设为 `true` 时，Agent 检索失败可显式降级为 `standard` 并记录告警；默认 `false`（明确报错，便于评测与排障） |
 | `WIKI_MCP_URL` | 空字符串 | 可选；当需要 CaseGen 后端执行兜底回查核验时使用的 MCP 地址（如 `http://127.0.0.1:8091/api/mcp/`） |

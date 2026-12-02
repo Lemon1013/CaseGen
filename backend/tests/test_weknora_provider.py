@@ -108,6 +108,7 @@ def test_weknora_provider_metadata_and_types_endpoint(tmp_app_data, monkeypatch)
     assert cfg_keys == [
         "external_project_id",
         "external_project_name",
+        "mcp_server_name",
         "top_k",
         "timeout_sec",
         "tenant_id",

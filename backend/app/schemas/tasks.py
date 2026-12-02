@@ -134,6 +134,7 @@ class TaskCitationOut(BaseModel):
     citation_type: str = "wiki"
     source_chunk_id: Optional[int] = None
     content_excerpt: str = ""
+    evidence_snippet: str = ""
     clause_ids: List[str] = Field(default_factory=list)
     anchor_clause: Optional[str] = None
     knowledge_source_id: Optional[int] = None
@@ -163,6 +164,7 @@ class RetrievalCheckpointOut(BaseModel):
     knowledge_status: str = "ready"
     knowledge_message: str = ""
     source_warnings: List[Dict[str, Any]] = Field(default_factory=list)
+    source_statuses: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class RetrievalCheckpointConfirm(BaseModel):

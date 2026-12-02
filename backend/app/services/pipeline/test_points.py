@@ -21,7 +21,7 @@ from app.services.pipeline.common import (
     _set_status,
     invoke_chat,
 )
-from app.services.pipeline.context import _reference_cases_text
+from app.services.pipeline.context import _append_supplemental_context, _reference_cases_text
 from app.services.pipeline.retrieval import load_confirmed_retrieval_context
 from app.services.task_events import append_event
 from app.services.task_state import InvalidTransition
@@ -68,7 +68,7 @@ def run_generate_test_points(
         return _fail_task(session, task, "No confirmed retrieval checkpoint", publish_stream=True)
 
     try:
-        _query, context, _supplemental, _selected_ids = load_confirmed_retrieval_context(retrieval)
+        _query, context, supplemental_text, _selected_ids = load_confirmed_retrieval_context(retrieval)
         prompt = _resolve_prompt_by_type(session, "test_points")
         prompt_is_self_contained = _test_points_prompt_is_self_contained(prompt.content)
         model = _resolve_model(session, task)
@@ -135,6 +135,7 @@ def run_generate_test_points(
             {"role": "system", "content": prompt.content},
             {"role": "user", "content": "\n".join(user_parts)},
         ]
+        _append_supplemental_context(messages, supplemental_text)
         if reference_text:
             messages.append({"role": "user", "content": reference_text})
 

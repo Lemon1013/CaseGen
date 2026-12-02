@@ -31,6 +31,8 @@ from app.services.task_stream import task_stream
 
 ALLOWED_PROJECT_ID = "01a9c36b-492e-4906-81a6-b54f917a2455"
 FOREIGN_PROJECT_ID = "99999999-492e-4906-81a6-b54f917a2455"
+WEKNORA_DOCUMENT_ID = "33333333-3333-4333-8333-333333333333"
+WEKNORA_CHUNK_ID = "44444444-4444-4444-8444-444444444444"
 
 
 def _sse_frame(event: str, payload: object) -> str:
@@ -109,6 +111,7 @@ def _install_mock_dsh(
     sse_frames: list[str] | None = None,
     presets: list[dict] | None = None,
     reasoning_effort: str | None = None,
+    scoped_records: list[dict] | None = None,
 ):
     state: dict = {
         "calls": [],
@@ -157,6 +160,12 @@ def _install_mock_dsh(
             )
         if path.endswith("/prompt-stream") and request.method == "POST":
             state["prompt_body"] = json.loads(request.content)
+            if scoped_records is not None:
+                from app.services.retrieval_scope import LEDGER_FILE, SCOPE_FILE
+                scope = json.loads((state["workspace"] / SCOPE_FILE).read_text())
+                (state["workspace"] / LEDGER_FILE).write_text(json.dumps({
+                    "version": 1, "run_id": scope["run_id"], "records": scoped_records,
+                }))
             body = "".join(sse_frames or [])
             return httpx.Response(
                 200,
@@ -873,3 +882,631 @@ def test_dsh_agent_repairs_malformed_json_in_same_session(retrieval_env, monkeyp
         snap = json.loads(cp.retrieval_json)
         assert snap["agent_retrieval"]["json_repaired"] is True
         assert snap["agent_retrieval"]["ledger"]["unique_search_chunks"] == 1
+
+
+def _use_weknora_source(retrieval_env):
+    with Session(get_engine()) as session:
+        source = session.get(ProjectKnowledgeSource, retrieval_env["source_id"])
+        source.provider_type = "weknora"
+        session.add(source)
+        session.commit()
+
+
+def _weknora_records(kb_id=ALLOWED_PROJECT_ID):
+    return [{"server_name": "weknora", "tool": "search_knowledge", "evidence": [{
+        "knowledge_base_id": kb_id, "knowledge_id": WEKNORA_DOCUMENT_ID,
+        "chunk_id": WEKNORA_CHUNK_ID, "title": "收盘价规则",
+        "content": "第4.1.3条：收盘价通过收盘集合竞价产生。", "score": 0.9,
+    }]}]
+
+
+def test_weknora_task_scope_and_canonical_evidence_reach_confirmation(retrieval_env, monkeypatch):
+    from app.services.retrieval_scope import SCOPE_FILE
+
+    _use_weknora_source(retrieval_env)
+    # Bindings in another project must never enter this task's trusted scope.
+    with Session(get_engine()) as session:
+        foreign = Project(name="其他空间", slug="foreign-weknora", is_public=True)
+        session.add(foreign)
+        session.flush()
+        session.add(ProjectKnowledgeSource(project_id=foreign.id, name="其他库", provider_type="weknora",
+            config_json=json.dumps({"external_project_id": FOREIGN_PROJECT_ID})))
+        session.commit()
+    final = {"schema_version": "retrieval-result.v1", "status": "ready", "hits": [{
+        "external_project_id": ALLOWED_PROJECT_ID, "chunk_id": WEKNORA_CHUNK_ID,
+    }, {"external_project_id": FOREIGN_PROJECT_ID, "chunk_id": WEKNORA_CHUNK_ID}]}
+    state = _install_mock_dsh(monkeypatch, scoped_records=_weknora_records(), sse_frames=[
+        _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+        _sse_frame("delta", {"delta": json.dumps(final)}),
+        _sse_frame("turn_end", {"reason": "completed"}),
+    ])
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        out = run_retrieval_stage(session, task, req, stream_task_id=task.id)
+        assert out.status == "awaiting_confirmation"
+        scope = json.loads((state["workspace"] / SCOPE_FILE).read_text())
+        assert scope["sources"] == [{"provider_type": "weknora", "mcp_server_name": "weknora",
+                                      "external_project_id": ALLOWED_PROJECT_ID}]
+        assert scope["max_tool_calls"] == 12  # Test override is independent of the default 24.
+        citations = session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        assert len(citations) == 1
+        assert citations[0].file_path == "chunks/" + WEKNORA_CHUNK_ID
+        assert "收盘集合竞价" in citations[0].content_excerpt
+        assert json.loads(citations[0].external_metadata_json)["provider_type"] == "weknora"
+        assert ALLOWED_PROJECT_ID in json.dumps(state["prompt_body"])
+        assert FOREIGN_PROJECT_ID not in json.dumps(state["prompt_body"])
+
+
+@pytest.mark.parametrize("scores", [[0.986, 0.869, 0.089], [0.089, 0.986, 0.869]])
+def test_weknora_repeated_queries_keep_best_search_score_and_separate_read_evidence(tmp_path, scores):
+    from app.services.retrieval_scope import LEDGER_FILE
+
+    source = retrieval_agent.AllowedWikiSource(1, "WeKnora", "weknora", ALLOWED_PROJECT_ID, "规则库", mcp_server_name="weknora")
+    records = []
+    for index, score in enumerate(scores):
+        record = _weknora_records()[0]
+        record["evidence"][0].update(score=score, content=f"查询 {index} 的命中摘要")
+        records.append(record)
+    read = _weknora_records()[0]
+    read["tool"] = "read_document"
+    read["evidence"][0].update(score=0, content="读取后补全的原始条款")
+    records.append(read)
+    (tmp_path / LEDGER_FILE).write_text(json.dumps({"version": 1, "run_id": "scores", "records": records}))
+    ledger = retrieval_agent.ToolLedger()
+    ledger.load_weknora_evidence(tmp_path, "scores", [source])
+    # Loading an updated ledger again must be idempotent, including after a
+    # same-session final-output format repair.
+    ledger.load_weknora_evidence(tmp_path, "scores", [source])
+    search, section = ledger.lookup(ALLOWED_PROJECT_ID, WEKNORA_CHUNK_ID)
+    assert search["score"] == max(scores)
+    assert search["snippet"] == f"查询 {scores.index(max(scores))} 的命中摘要"
+    assert section.merged_content() == "读取后补全的原始条款"
+    result, _ = retrieval_agent.parse_and_validate_retrieval_payload(json.dumps({
+        "schema_version": "retrieval-result.v1", "status": "ready", "hits": [{
+            "external_project_id": ALLOWED_PROJECT_ID, "chunk_id": WEKNORA_CHUNK_ID, "relevance": "high",
+        }],
+    }), allowed_source_map={ALLOWED_PROJECT_ID: source}, ledger=ledger, max_citations=6)
+    assert result.hits[0].score == max(scores)
+    assert result.hits[0].evidence_snippet == "读取后补全的原始条款"
+
+
+@pytest.mark.parametrize("records", [None, _weknora_records(FOREIGN_PROJECT_ID)])
+def test_weknora_missing_guard_or_cross_space_ledger_fails_closed(retrieval_env, monkeypatch, records):
+    _use_weknora_source(retrieval_env)
+    _install_mock_dsh(monkeypatch, scoped_records=records, sse_frames=[
+        _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+        _sse_frame("delta", {"delta": json.dumps({"schema_version": "retrieval-result.v1", "status": "no_hits", "hits": []})}),
+        _sse_frame("turn_end", {"reason": "completed"}),
+    ])
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        out = run_retrieval_stage(session, task, req, stream_task_id=task.id)
+        assert out.status == "failed"
+        run = session.exec(select(TaskRetrievalRun).where(TaskRetrievalRun.task_id == task.id)).one()
+        assert run.error_category == "scope_verification"
+        assert not session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+
+
+def test_weknora_guard_verified_no_hits_preserves_confirmation(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    _install_mock_dsh(monkeypatch, scoped_records=[], sse_frames=[
+        _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+        _sse_frame("delta", {"delta": json.dumps({"schema_version": "retrieval-result.v1", "status": "no_hits", "hits": []})}),
+        _sse_frame("turn_end", {"reason": "completed"}),
+    ])
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert run_retrieval_stage(session, task, req, stream_task_id=task.id).status == "awaiting_confirmation"
+
+
+@pytest.mark.parametrize("case", ["run_id", "symlink", "forged_chunk"])
+def test_weknora_ledger_rejects_tampering_and_forged_final_hits(tmp_path, case):
+    from app.services.retrieval_scope import LEDGER_FILE
+
+    source = retrieval_agent.AllowedWikiSource(1, "WeKnora", "weknora", ALLOWED_PROJECT_ID, "规则库", mcp_server_name="weknora")
+    payload = {"version": 1, "run_id": "run-1", "records": _weknora_records()}
+    if case == "run_id":
+        payload["run_id"] = "run-other"
+    ledger_path = tmp_path / LEDGER_FILE
+    if case == "symlink":
+        other = tmp_path / "other-ledger.json"
+        other.write_text(json.dumps(payload))
+        ledger_path.symlink_to(other)
+    else:
+        ledger_path.write_text(json.dumps(payload))
+    ledger = retrieval_agent.ToolLedger()
+    if case != "forged_chunk":
+        with pytest.raises(retrieval_agent.RetrievalExecutionError, match="账本"):
+            ledger.load_weknora_evidence(tmp_path, "run-1", [source])
+    else:
+        ledger.load_weknora_evidence(tmp_path, "run-1", [source])
+        with pytest.raises(retrieval_agent.RetrievalExecutionError) as error:
+            retrieval_agent.parse_and_validate_retrieval_payload(json.dumps({
+                "schema_version": "retrieval-result.v1", "status": "ready", "hits": [{
+                    "external_project_id": ALLOWED_PROJECT_ID, "chunk_id": FOREIGN_PROJECT_ID,
+                }],
+            }), allowed_source_map={ALLOWED_PROJECT_ID: source}, ledger=ledger, max_citations=15)
+        assert error.value.category == "no_verified_hits"
+
+
+def _add_lexiang_source(retrieval_env: dict) -> int:
+    with Session(get_engine()) as session:
+        src = ProjectKnowledgeSource(
+            project_id=retrieval_env["project_id"],
+            name="乐享业务知识库",
+            provider_type="lexiang",
+            base_url="https://lxapi.lexiangla.com",
+            auth_type="oauth2_client_credentials",
+            credentials_json=json.dumps({"app_key": "k", "app_secret": "s"}),
+            config_json=json.dumps({"external_project_id": "space:sp_test_01", "top_k": 6}, ensure_ascii=False),
+            priority=20,
+            weight=1.0,
+            enabled=True,
+        )
+        session.add(src)
+        session.commit()
+        session.refresh(src)
+        return int(src.id)
+
+
+def test_hybrid_retrieval_merges_mcp_agent_and_api_provider_with_statuses(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    lexiang_id = _add_lexiang_source(retrieval_env)
+    _install_mock_dsh(
+        monkeypatch,
+        scoped_records=_weknora_records(),
+        sse_frames=[
+            _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+            _sse_frame(
+                "delta",
+                {
+                    "delta": json.dumps(
+                        {
+                            "schema_version": "retrieval-result.v1",
+                            "status": "ready",
+                            "hits": [
+                                {
+                                    "external_project_id": ALLOWED_PROJECT_ID,
+                                    "chunk_id": WEKNORA_CHUNK_ID,
+                                    "relevance": "high",
+                                    "reason": "直接定义收盘价规则",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                },
+            ),
+            _sse_frame("turn_end", {"reason": "completed"}),
+            _sse_frame("done", "[DONE]"),
+        ],
+    )
+
+    from app.services.knowledge_providers.lexiang import LexiangProvider
+
+    def fake_lexiang_search(self, source, query, *, top_k=None):
+        return [
+            KnowledgeHit(
+                chunk_id="lx-101",
+                title="乐享-停牌与收盘价补充说明",
+                file_path="lexiang/close-price",
+                document_path="lexiang/close-price",
+                score=0.95,
+                snippet="停牌当日无成交时沿用前收盘价",
+                evidence_snippet="停牌当日无成交时沿用前收盘价",
+                raw={"url": "https://lexiangla.com/docs/101"},
+            )
+        ]
+
+    monkeypatch.setattr(LexiangProvider, "search", fake_lexiang_search)
+
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert task is not None and req is not None
+        out = run_retrieval_stage(session, task, req, stream_task_id=int(task.id))
+        assert out.status == "awaiting_confirmation"
+
+        citations = session.exec(
+            select(TaskCitation).where(TaskCitation.task_id == task.id).order_by(TaskCitation.id.asc())
+        ).all()
+        assert len(citations) == 2
+        metas = [json.loads(c.external_metadata_json or "{}") for c in citations]
+        assert {m.get("retrieval_mode") for m in metas} == {"agent_mcp", "provider_api"}
+        # Lexiang hit score 0.95 > WeKnora hit score 0.88 -> ranked first
+        assert citations[0].knowledge_source_id == lexiang_id
+        assert citations[1].knowledge_source_id == retrieval_env["source_id"]
+
+        cp = session.exec(
+            select(TaskRetrievalCheckpoint).where(TaskRetrievalCheckpoint.task_id == task.id)
+        ).one()
+        snap = json.loads(cp.retrieval_json)
+        assert snap["knowledge_status"] == "ready"
+        assert snap["agent_retrieval"]["hybrid"] is True
+        statuses = snap["source_statuses"]
+        assert len(statuses) == 2
+        by_sid = {st["source_id"]: st for st in statuses}
+        assert by_sid[retrieval_env["source_id"]]["mode"] == "agent_mcp"
+        assert by_sid[retrieval_env["source_id"]]["status"] == "succeeded"
+        assert by_sid[retrieval_env["source_id"]]["hit_count"] == 1
+        assert by_sid[lexiang_id]["mode"] == "provider_api"
+        assert by_sid[lexiang_id]["status"] == "succeeded"
+        assert by_sid[lexiang_id]["hit_count"] == 1
+
+        events = session.exec(select(TaskEvent).where(TaskEvent.task_id == task.id)).all()
+        assert any("Agent 1 条，接口 1 条" in e.message for e in events)
+
+    app = create_app()
+    client = TestClient(app)
+    resp = client.get(f"/api/tasks/{retrieval_env['task_id']}/retrieval-checkpoint")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["source_statuses"]) == 2
+    assert {s["mode"] for s in body["source_statuses"]} == {"agent_mcp", "provider_api"}
+
+
+def test_hybrid_retrieval_keeps_agent_hits_when_api_source_fails(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    lexiang_id = _add_lexiang_source(retrieval_env)
+    _install_mock_dsh(
+        monkeypatch,
+        scoped_records=_weknora_records(),
+        sse_frames=[
+            _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+            _sse_frame(
+                "delta",
+                {
+                    "delta": json.dumps(
+                        {
+                            "schema_version": "retrieval-result.v1",
+                            "status": "ready",
+                            "hits": [
+                                {
+                                    "external_project_id": ALLOWED_PROJECT_ID,
+                                    "chunk_id": WEKNORA_CHUNK_ID,
+                                    "relevance": "high",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                },
+            ),
+            _sse_frame("turn_end", {"reason": "completed"}),
+            _sse_frame("done", "[DONE]"),
+        ],
+    )
+
+    from app.services.knowledge_providers.base import KnowledgeProviderError
+    from app.services.knowledge_providers.lexiang import LexiangProvider
+
+    def fail_lexiang(self, source, query, *, top_k=None):
+        raise KnowledgeProviderError("timeout", "乐享检索超时")
+
+    monkeypatch.setattr(LexiangProvider, "search", fail_lexiang)
+
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert task is not None and req is not None
+        out = run_retrieval_stage(session, task, req, stream_task_id=int(task.id))
+        assert out.status == "awaiting_confirmation"
+
+        citations = session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        assert len(citations) == 1
+        assert citations[0].knowledge_source_id == retrieval_env["source_id"]
+
+        cp = session.exec(
+            select(TaskRetrievalCheckpoint).where(TaskRetrievalCheckpoint.task_id == task.id)
+        ).one()
+        snap = json.loads(cp.retrieval_json)
+        assert snap["knowledge_status"] == "ready"
+        assert any(w["source_id"] == lexiang_id and w["category"] == "timeout" for w in snap["source_warnings"])
+        by_sid = {st["source_id"]: st for st in snap["source_statuses"]}
+        assert by_sid[retrieval_env["source_id"]]["status"] == "succeeded"
+        assert by_sid[lexiang_id]["status"] == "failed"
+        assert by_sid[lexiang_id]["warning_category"] == "timeout"
+
+
+def test_hybrid_retrieval_keeps_api_hits_when_agent_fails_without_fallback(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    lexiang_id = _add_lexiang_source(retrieval_env)
+    monkeypatch.setattr(config, "RETRIEVAL_AGENT_FALLBACK_TO_STANDARD", False)
+    # Missing casegen-retrieval preset causes Agent failure.
+    _install_mock_dsh(monkeypatch, presets=[{"id": "ptc"}])
+
+    from app.services.knowledge_providers.lexiang import LexiangProvider
+
+    monkeypatch.setattr(
+        LexiangProvider,
+        "search",
+        lambda self, source, query, *, top_k=None: [
+            KnowledgeHit(
+                chunk_id="lx-202",
+                title="乐享兜底命中文档",
+                file_path="lexiang/doc-202",
+                document_path="lexiang/doc-202",
+                score=0.82,
+                snippet="来自乐享接口的命中内容",
+                evidence_snippet="来自乐享接口的命中内容",
+            )
+        ],
+    )
+
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert task is not None and req is not None
+        out = run_retrieval_stage(session, task, req, stream_task_id=int(task.id))
+        assert out.status == "awaiting_confirmation"
+
+        citations = session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        assert len(citations) == 1
+        assert citations[0].knowledge_source_id == lexiang_id
+
+        cp = session.exec(
+            select(TaskRetrievalCheckpoint).where(TaskRetrievalCheckpoint.task_id == task.id)
+        ).one()
+        snap = json.loads(cp.retrieval_json)
+        assert snap["knowledge_status"] == "ready"
+        by_sid = {st["source_id"]: st for st in snap["source_statuses"]}
+        assert by_sid[retrieval_env["source_id"]]["mode"] == "agent_mcp"
+        assert by_sid[retrieval_env["source_id"]]["status"] == "failed"
+        assert by_sid[lexiang_id]["mode"] == "provider_api"
+        assert by_sid[lexiang_id]["status"] == "succeeded"
+
+
+def test_hybrid_retrieval_agent_fallback_merges_with_api_source(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    lexiang_id = _add_lexiang_source(retrieval_env)
+    monkeypatch.setattr(config, "RETRIEVAL_AGENT_FALLBACK_TO_STANDARD", True)
+    _install_mock_dsh(monkeypatch, presets=[{"id": "ptc"}])
+
+    from app.services.knowledge_providers.lexiang import LexiangProvider
+    from app.services.knowledge_providers.weknora import WeKnoraProvider
+
+    monkeypatch.setattr(
+        WeKnoraProvider,
+        "search",
+        lambda self, source, query, *, top_k=None: [
+            KnowledgeHit(
+                chunk_id=WEKNORA_CHUNK_ID,
+                title="WeKnora 回退接口命中",
+                file_path="chunks/wk-1",
+                document_path="chunks/wk-1",
+                score=0.80,
+                snippet="WeKnora 标准接口回退结果",
+                evidence_snippet="WeKnora 标准接口回退结果",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        LexiangProvider,
+        "search",
+        lambda self, source, query, *, top_k=None: [
+            KnowledgeHit(
+                chunk_id="lx-303",
+                title="乐享接口命中",
+                file_path="lexiang/doc-303",
+                document_path="lexiang/doc-303",
+                score=0.90,
+                snippet="乐享接口结果",
+                evidence_snippet="乐享接口结果",
+            )
+        ],
+    )
+
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert task is not None and req is not None
+        out = run_retrieval_stage(session, task, req, stream_task_id=int(task.id))
+        assert out.status == "awaiting_confirmation"
+
+        citations = session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        assert len(citations) == 2
+        cp = session.exec(
+            select(TaskRetrievalCheckpoint).where(TaskRetrievalCheckpoint.task_id == task.id)
+        ).one()
+        snap = json.loads(cp.retrieval_json)
+        by_sid = {st["source_id"]: st for st in snap["source_statuses"]}
+        assert by_sid[retrieval_env["source_id"]]["status"] == "fallback_api"
+        assert by_sid[retrieval_env["source_id"]]["hit_count"] == 1
+        assert by_sid[lexiang_id]["status"] == "succeeded"
+        assert by_sid[lexiang_id]["hit_count"] == 1
+
+
+def test_merge_search_results_dedups_and_prefers_agent_mode():
+    from app.services.knowledge_providers.base import SourceRetrievalStatus
+    from app.services.pipeline.retrieval import _merge_search_results
+
+    agent_res = ProjectKnowledgeSearchResult(
+        configured=True,
+        empty_reason="none",
+        hits=[
+            KnowledgeHit(
+                source_id=1,
+                source_name="WeKnora",
+                provider_type="weknora",
+                chunk_id="c-1",
+                title="规则A",
+                file_path="a.md",
+                score=0.85,
+                weighted_score=0.85,
+                snippet="Agent 补读后的完整条款内容",
+                raw={"retrieval_mode": "agent_mcp"},
+            )
+        ],
+        source_statuses=[
+            SourceRetrievalStatus(
+                source_id=1,
+                source_name="WeKnora",
+                provider_type="weknora",
+                mode="agent_mcp",
+                status="succeeded",
+                hit_count=1,
+            )
+        ],
+    )
+    api_res = ProjectKnowledgeSearchResult(
+        configured=True,
+        empty_reason="none",
+        hits=[
+            KnowledgeHit(
+                source_id=1,
+                source_name="WeKnora",
+                provider_type="weknora",
+                chunk_id="c-1",
+                title="规则A",
+                file_path="a.md",
+                score=0.85,
+                weighted_score=0.85,
+                snippet="接口返回的短片段",
+                raw={"retrieval_mode": "provider_api"},
+            ),
+            KnowledgeHit(
+                source_id=2,
+                source_name="乐享",
+                provider_type="lexiang",
+                chunk_id="lx-1",
+                title="规则B",
+                file_path="b.md",
+                score=0.70,
+                weighted_score=0.70,
+                snippet="乐享补充规则",
+                raw={"retrieval_mode": "provider_api"},
+            ),
+        ],
+        source_statuses=[
+            SourceRetrievalStatus(
+                source_id=2,
+                source_name="乐享",
+                provider_type="lexiang",
+                mode="provider_api",
+                status="succeeded",
+                hit_count=1,
+            )
+        ],
+    )
+
+    merged = _merge_search_results([agent_res, api_res], source_order=[2, 1])
+    assert len(merged.hits) == 2
+    assert merged.hits[0].chunk_id == "c-1"
+    assert merged.hits[0].raw["retrieval_mode"] == "agent_mcp"
+    assert merged.hits[1].chunk_id == "lx-1"
+    assert [st.source_id for st in merged.source_statuses] == [2, 1]
+    assert merged.source_statuses[0].hit_count == 1
+    assert merged.source_statuses[1].hit_count == 1
+
+
+def test_agent_retrieval_enforces_per_source_top_k_limit(retrieval_env, monkeypatch):
+    _use_weknora_source(retrieval_env)
+    with Session(get_engine()) as session:
+        src = session.get(ProjectKnowledgeSource, retrieval_env["source_id"])
+        assert src is not None
+        cfg = json.loads(src.config_json or "{}")
+        cfg["top_k"] = 2
+        src.config_json = json.dumps(cfg, ensure_ascii=False)
+        session.add(src)
+        session.commit()
+
+    chunk_ids = [
+        "44444444-4444-4444-8444-444444444441",
+        "44444444-4444-4444-8444-444444444442",
+        "44444444-4444-4444-8444-444444444443",
+    ]
+    scoped_records = [
+        {
+            "server_name": "weknora",
+            "tool": "search_knowledge",
+            "evidence": [
+                {
+                    "knowledge_base_id": ALLOWED_PROJECT_ID,
+                    "knowledge_id": WEKNORA_DOCUMENT_ID,
+                    "chunk_id": cid,
+                    "title": f"收盘价条款 {idx + 1}",
+                    "content": f"条款内容 {idx + 1}",
+                    "score": 0.95 - idx * 0.05,
+                }
+                for idx, cid in enumerate(chunk_ids)
+            ],
+        }
+    ]
+    state = _install_mock_dsh(
+        monkeypatch,
+        scoped_records=scoped_records,
+        sse_frames=[
+            _sse_frame("connected", {"sessionId": "sess-ret-1"}),
+            _sse_frame(
+                "delta",
+                {
+                    "delta": json.dumps(
+                        {
+                            "schema_version": "retrieval-result.v1",
+                            "status": "ready",
+                            "hits": [
+                                {
+                                    "external_project_id": ALLOWED_PROJECT_ID,
+                                    "chunk_id": cid,
+                                    "relevance": "high",
+                                }
+                                for cid in chunk_ids
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                },
+            ),
+            _sse_frame("turn_end", {"reason": "completed"}),
+            _sse_frame("done", "[DONE]"),
+        ],
+    )
+
+    with Session(get_engine()) as session:
+        task = session.get(GenerationTask, retrieval_env["task_id"])
+        req = session.get(Requirement, retrieval_env["requirement_id"])
+        assert task is not None and req is not None
+        out = run_retrieval_stage(session, task, req, stream_task_id=int(task.id))
+        assert out.status == "awaiting_confirmation"
+        citations = session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        assert len(citations) == 2
+
+    prompt_text = json.dumps(state["prompt_body"], ensure_ascii=False)
+    assert '"top_k": 2' in prompt_text or '\\"top_k\\": 2' in prompt_text
+    assert '"max_citations": 2' in prompt_text or '\\"max_citations\\": 2' in prompt_text
+
+    # Also verify per-source top_k truncation even when global max_citations is larger.
+    source = retrieval_agent.AllowedWikiSource(
+        1, "WeKnora", "weknora", ALLOWED_PROJECT_ID, "规则库", mcp_server_name="weknora", top_k=2
+    )
+    ledger = retrieval_agent.ToolLedger()
+    for idx, cid in enumerate(chunk_ids):
+        ledger.search_records[(ALLOWED_PROJECT_ID, cid)] = {
+            "project_id": ALLOWED_PROJECT_ID,
+            "chunk_id": cid,
+            "title": f"条款 {idx + 1}",
+            "path": f"chunks/{cid}",
+            "snippet": f"正文 {idx + 1}",
+            "score": 0.9 - idx * 0.1,
+        }
+    res, audit = retrieval_agent.parse_and_validate_retrieval_payload(
+        json.dumps(
+            {
+                "schema_version": "retrieval-result.v1",
+                "status": "ready",
+                "hits": [
+                    {"external_project_id": ALLOWED_PROJECT_ID, "chunk_id": cid, "relevance": "high"}
+                    for cid in chunk_ids
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        allowed_source_map={ALLOWED_PROJECT_ID: source},
+        ledger=ledger,
+        max_citations=15,
+    )
+    assert len(res.hits) == 2
+    assert audit["dropped_over_top_k_count"] == 1

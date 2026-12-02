@@ -86,6 +86,7 @@ from app.services.task_pipeline import (
     _fail_task,
 )
 from app.services.coverage import build_coverage
+from app.services.task_citations import effective_citation_counts, effective_task_citations
 from app.services.case_management import (
     CaseKeyConflictError,
     aggregate_draft_cases_by_points,
@@ -249,8 +250,7 @@ def _latest_review_row(session: Session, task_id: int) -> Optional[ReviewResult]
 
 
 def _citation_count(session: Session, task_id: int) -> int:
-    rows = session.exec(select(TaskCitation).where(TaskCitation.task_id == task_id)).all()
-    return len(rows)
+    return len(effective_task_citations(session, task_id))
 
 
 def _json_string_list(value: str | None) -> list[str]:
@@ -275,6 +275,7 @@ def _task_citation_out(
     available: bool = True,
     legacy: bool = False,
     legacy_reason: str | None = None,
+    evidence_snippet: str = "",
 ) -> TaskCitationOut:
     return TaskCitationOut(
         id=row.id,
@@ -286,6 +287,7 @@ def _task_citation_out(
         citation_type=getattr(row, "citation_type", "external") or "external",
         source_chunk_id=getattr(row, "source_chunk_id", None),
         content_excerpt=getattr(row, "content_excerpt", "") or "",
+        evidence_snippet=evidence_snippet or getattr(row, "content_excerpt", "") or row.snippet or "",
         clause_ids=_json_string_list(getattr(row, "clause_ids_json", "[]")),
         anchor_clause=getattr(row, "anchor_clause", None),
         knowledge_source_id=getattr(row, "knowledge_source_id", None),
@@ -302,15 +304,27 @@ def _checkpoint_out(session: Session, checkpoint: TaskRetrievalCheckpoint) -> Re
     selected = [int(x) for x in json.loads(checkpoint.selected_citation_ids_json or "[]")]
     candidates = [int(x) for x in json.loads(checkpoint.candidate_citation_ids_json or "[]")]
     rows = session.exec(select(TaskCitation).where(TaskCitation.id.in_(candidates)).order_by(col(TaskCitation.id))).all()
-    available = {row.id: _task_citation_out(row) for row in rows}
     try:
         snapshot = json.loads(checkpoint.retrieval_json or "{}")
     except json.JSONDecodeError:
         snapshot = {}
     if not isinstance(snapshot, dict):
         snapshot = {}
+    context = snapshot.get("context") or {}
+    snapshot_citations = context.get("citations", []) if isinstance(context, dict) else []
+    evidence_by_id = {
+        item.get("task_citation_id"): item.get("evidence_snippet")
+        for item in snapshot_citations
+        if isinstance(item, dict) and isinstance(item.get("evidence_snippet"), str)
+    }
+    available = {
+        row.id: _task_citation_out(row, evidence_snippet=evidence_by_id.get(row.id) or "")
+        for row in rows
+    }
     raw_warnings = snapshot.get("source_warnings")
     warnings = [item for item in raw_warnings if isinstance(item, dict)] if isinstance(raw_warnings, list) else []
+    raw_statuses = snapshot.get("source_statuses")
+    source_statuses = [item for item in raw_statuses if isinstance(item, dict)] if isinstance(raw_statuses, list) else []
     return RetrievalCheckpointOut(
         id=checkpoint.id, task_id=checkpoint.task_id, attempt=checkpoint.attempt,
         version=checkpoint.version, status=checkpoint.status, query=checkpoint.query,
@@ -322,6 +336,7 @@ def _checkpoint_out(session: Session, checkpoint: TaskRetrievalCheckpoint) -> Re
         knowledge_status=str(snapshot.get("knowledge_status") or "ready"),
         knowledge_message=str(snapshot.get("knowledge_message") or ""),
         source_warnings=warnings,
+        source_statuses=source_statuses,
     )
 
 
@@ -594,18 +609,7 @@ def _batch_to_task_out(
         if candidate is not None and candidate.status in SPACE_STATUSES:
             default_space = candidate
 
-    citation_counts: dict[int, int] = (
-        {
-            int(tid): int(cnt)
-            for tid, cnt in session.exec(
-                select(TaskCitation.task_id, func.count(TaskCitation.id))
-                .where(TaskCitation.task_id.in_(task_ids))
-                .group_by(TaskCitation.task_id)
-            ).all()
-        }
-        if task_ids
-        else {}
-    )
+    citation_counts = effective_citation_counts(session, task_ids)
 
     latest_draft_map: dict[int, CaseDraft] = {}
     if task_ids:
@@ -2014,11 +2018,7 @@ def list_citations(
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    rows = session.exec(
-        select(TaskCitation)
-        .where(TaskCitation.task_id == task_id)
-        .order_by(col(TaskCitation.id).asc())
-    ).all()
+    rows = effective_task_citations(session, task_id)
     out: list[TaskCitationOut] = []
     for r in rows:
         citation_type = getattr(r, "citation_type", None) or "wiki"

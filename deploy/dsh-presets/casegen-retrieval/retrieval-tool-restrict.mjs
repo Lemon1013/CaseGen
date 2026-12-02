@@ -1,4 +1,5 @@
 // Bundled with the preset so DSH resolves the guard from the installed package.
+import { createScopeController, loadScope } from './retrieval-scope.mjs'
 export const name = 'casegen-retrieval-tool-restrict'
 export const inject = ['tools', 'agents', 'agentPresets']
 
@@ -112,21 +113,34 @@ export function createGuard(agent, options = {}) {
 }
 
 export function apply(ctx, config = {}) {
-  const serverName = typeof config?.serverName === 'string' && config.serverName.trim()
-    ? config.serverName.trim()
-    : DEFAULT_SERVER_NAME
-  const allowedTools = buildAllowedToolNames(serverName)
   const installed = new Map()
 
   const install = (agent) => {
     if (installed.has(agent) || ctx.agentPresets.composedPreset(agent.ctx) !== PRESET_ID) return
     const dispose = agent.ctx.effect(() => {
-      const restrict = agent.ctx.tools.restrict({ allow: [...allowedTools] })
-      const guard = agent.ctx.tools.guard(createGuard(agent, {
-        serverName,
-        maxToolCalls: config?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS,
-      }))
+      const scope = loadScope(agent)
+      let controller = null
+      try {
+        if (scope) {
+          const cap = Number(config?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS)
+          scope.max_tool_calls = Math.min(scope.max_tool_calls, Number.isInteger(cap) && cap > 0 ? cap : DEFAULT_MAX_TOOL_CALLS)
+          controller = createScopeController(agent, scope)
+        }
+      } catch { /* Invalid trusted configuration must not leave tools unrestricted. */ }
+      const restrict = agent.ctx.tools.restrict({ allow: controller?.allowedTools ?? [] })
+      const guard = agent.ctx.tools.guard(controller ? (exec) => {
+        if (exec.name.endsWith('__wiki_search')) {
+          const reason = validateSearchArgs(exec.arguments ?? {})
+          if (reason) return reason
+        } else if (exec.name.endsWith('__wiki_read_evidence')) {
+          const reason = validateReadEvidenceArgs(exec.arguments ?? {})
+          if (reason) return reason
+        }
+        return controller.guard(exec)
+      } : () => '检索任务范围缺失或无效，拒绝调用知识库工具')
+      const observer = controller ? agent.ctx.on('tools/result', controller.observe) : null
       return () => {
+        observer?.()
         guard()
         restrict()
       }

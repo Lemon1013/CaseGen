@@ -17,6 +17,7 @@ from app.models.entities import (
     TestPoint,
     TestPointCitation,
 )
+from app.services.task_citations import effective_task_citations
 
 TEST_DIMENSIONS = (
     "positive",
@@ -241,7 +242,7 @@ def validate_point_inputs(
     allowed_dimensions = set(task_dimensions(task))
     valid_citations = {
         int(row.id)
-        for row in session.exec(select(TaskCitation).where(TaskCitation.task_id == task.id)).all()
+        for row in effective_task_citations(session, int(task.id))
         if row.id is not None
     }
     normalized: list[dict[str, Any]] = []
@@ -267,7 +268,7 @@ def validate_point_inputs(
             raise ValueError(f"测试点 {key} 的优先级必须是 P0/P1/P2")
         citation_ids = [int(item) for item in (raw.get("citation_ids") or [])]
         if any(item not in valid_citations for item in citation_ids):
-            raise ValueError(f"测试点 {key} 引用了不属于当前任务的 citation")
+            raise ValueError(f"测试点 {key} 引用了不属于当前任务或未在检索确认中选用的 citation")
         normalized.append(
             {
                 "stable_key": key,

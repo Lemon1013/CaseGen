@@ -11,6 +11,7 @@ from app.services.knowledge_providers.base import (
     RemoteFileContent,
     RemoteFileItem,
     RemoteScope,
+    SourceRetrievalStatus,
     SourceWarning,
     mask_credentials,
     parse_json_dict,
@@ -31,8 +32,10 @@ from app.services.knowledge_providers.registry import (
     register_provider,
 )
 from app.services.knowledge_providers.service import (
+    is_source_configured,
     list_source_files,
     read_source_file,
+    search_knowledge_sources,
     search_project_knowledge,
 )
 
@@ -51,9 +54,11 @@ __all__ = [
     "RemoteFileItem",
     "RemoteScope",
     "SourceCircuitBreaker",
+    "SourceRetrievalStatus",
     "SourceWarning",
     "WeKnoraProvider",
     "get_provider",
+    "is_source_configured",
     "knowledge_circuit_breaker",
     "list_provider_types",
     "list_source_files",
@@ -61,6 +66,7 @@ __all__ = [
     "parse_json_dict",
     "read_source_file",
     "register_provider",
+    "search_knowledge_sources",
     "search_project_knowledge",
     "validate_http_base_url",
     "validate_safe_file_path",

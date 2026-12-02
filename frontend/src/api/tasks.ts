@@ -172,6 +172,17 @@ export interface RetrievalSourceWarning {
   message: string
 }
 
+export interface RetrievalSourceStatus {
+  source_id?: number | null
+  source_name: string
+  provider_type?: string
+  mode: 'agent_mcp' | 'provider_api'
+  status: 'succeeded' | 'no_hits' | 'failed' | 'fallback_api'
+  hit_count: number
+  warning_category?: string
+  message?: string
+}
+
 export type RetrievalKnowledgeStatus = 'ready' | 'not_configured' | 'no_hits' | 'source_error'
 
 export interface RetrievalCheckpoint {
@@ -190,6 +201,7 @@ export interface RetrievalCheckpoint {
   knowledge_status?: RetrievalKnowledgeStatus
   knowledge_message?: string
   source_warnings?: RetrievalSourceWarning[]
+  source_statuses?: RetrievalSourceStatus[]
   conflict_groups?: KnowledgeConflict[]
 }
 
