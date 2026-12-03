@@ -228,10 +228,8 @@ def test_seed_default_prompts_only_targets_system_visibility(tmp_app_data):
 
     assert priv_after is not None and priv_after.is_active is True and priv_after.visibility == "private"
     assert shared_after is not None and shared_after.is_active is True and shared_after.visibility == "shared"
-    assert len(sys_gen) == 1
-    assert sys_gen[0].name == "default_generate"
-    assert sys_gen[0].owner_user_id is None
-    assert sys_gen[0].visibility == "system"
+    assert {item.name for item in sys_gen} == {"功能测试场景生成", "非功能测试场景生成"}
+    assert all(item.owner_user_id is None and item.visibility == "system" for item in sys_gen)
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +383,9 @@ def test_ordinary_user_prompt_creation_and_visibility_rules(tmp_app_data, monkey
         for p in admin.get("/api/prompts", params={"type": "generate", "visibility": "system"}, headers=_origin()).json()
         if p["is_active"]
     ]
-    assert len(sys_gens) == 1
+    assert len(sys_gens) >= 1
+    for extra in sys_gens[1:]:
+        assert admin.delete(f"/api/prompts/{extra['id']}", headers=_origin()).status_code == 200
     assert admin.delete(f"/api/prompts/{sys_gens[0]['id']}", headers=_origin()).status_code == 409
 
 
@@ -713,7 +713,7 @@ def test_system_generate_prompt_permissions_for_ordinary_user(tmp_app_data, monk
 
     items = alice.get("/api/prompts", params={"type": "generate", "visibility": "system"}, headers=_origin()).json()
     assert len(items) >= 1
-    sys_prompt = next(p for p in items if p["name"] == "default_generate")
+    sys_prompt = next(p for p in items if p["name"] == "功能测试场景生成")
     assert sys_prompt["visibility"] == "system"
     assert sys_prompt["owner_user_id"] is None
     assert sys_prompt["owner_username"] is None
@@ -1321,7 +1321,13 @@ def test_prompt_api_hardening_engine_visibility_and_last_system_protection(tmp_a
         headers=_origin(),
     ).json()
     active_sys = [p for p in sys_gens if p["is_active"]]
-    assert len(active_sys) == 1
+    assert len(active_sys) >= 1
+    for extra in active_sys[1:]:
+        assert admin.put(
+            f"/api/prompts/{extra['id']}",
+            headers=_origin(),
+            json={"is_active": False},
+        ).status_code == 200
     only_sys_id = active_sys[0]["id"]
 
     assert admin.put(

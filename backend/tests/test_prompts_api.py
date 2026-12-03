@@ -241,7 +241,7 @@ def test_seed_keeps_custom_active_prompt(tmp_app_data):
 
     custom = next(item for item in active if item.id == created["id"])
     assert custom.content == "团队自定义提示词"
-    assert any(item.name == "default_generate" for item in active)
+    assert any(item.name == "功能测试场景生成" for item in active)
     assert platform_custom is not None
     assert platform_custom.is_active is True
     assert platform_custom.content == "团队自定义平台产物提示词"
@@ -389,7 +389,7 @@ def test_seed_adds_inactive_bundled_test_points_for_custom_active(tmp_app_data):
         ).all()
 
     custom = next(row for row in rows if row.id == custom.id)
-    bundled = [row for row in rows if row.name == "default_test_points" and "model_citation_label" in row.content]
+    bundled = [row for row in rows if row.name == "测试点拆解" and "model_citation_label" in row.content]
     assert custom.is_active is True
     assert bundled
     assert all(row.is_active is False for row in bundled)
@@ -490,3 +490,110 @@ def test_delete_prompt_is_safe_for_runtime_and_history(tmp_app_data):
     )
     assert client.delete(f"/api/prompts/{only_active['id']}").status_code == 200
     assert client.delete("/api/prompts/999999").status_code == 404
+
+
+def test_nfr_generate_prompt_seeded_and_dimensions_supported(tmp_app_data):
+    from app.services.agent_skills import find_skill
+    from app.services.pipeline.common import _resolve_default_generate_prompt
+
+    client = TestClient(create_app())
+    gen_prompts = client.get("/api/prompts", params={"type": "generate"}).json()
+    by_name = {p["name"]: p for p in gen_prompts if p["is_active"]}
+    assert "功能测试场景生成" in by_name
+    assert "非功能测试场景生成" in by_name
+
+    nfr = by_name["非功能测试场景生成"]
+    assert nfr["visibility"] == "system"
+    assert nfr["version"] >= BUNDLED_PROMPT_VERSION
+    assert all(
+        token in nfr["content"]
+        for token in ("[E#]", "待确认", "只输出 Markdown", "## TC-xxx", "容量", "性能", "可靠性", "灾备")
+    )
+
+    with Session(get_engine()) as session:
+        resolved = _resolve_default_generate_prompt(session)
+    assert resolved is not None
+    assert resolved.name == "功能测试场景生成"
+
+    task_resp = client.post(
+        "/api/tasks",
+        json={
+            "title": "新债券非功能测试场景",
+            "description": "验证 XTS 与 EzCSR 的容量、性能、可靠性与灾备场景",
+            "prompt_template_id": nfr["id"],
+            "test_dimensions": ["capacity", "performance", "reliability", "disaster_recovery", "compatibility"],
+        },
+    )
+    assert task_resp.status_code == 200, task_resp.text
+    task_body = task_resp.json()
+    assert task_body["prompt_template_id"] == nfr["id"]
+    assert task_body["test_dimensions"] == [
+        "capacity",
+        "performance",
+        "reliability",
+        "disaster_recovery",
+        "compatibility",
+    ]
+
+    skill = find_skill("nfr-scenario-generator")
+    assert skill is not None
+    assert skill.path.endswith(".agents/skills/nfr-scenario-generator/SKILL.md")
+
+
+def test_prompt_category_crud_filter_and_fork(tmp_app_data):
+    client = TestClient(create_app())
+
+    gen_items = client.get("/api/prompts", params={"type": "generate"}).json()
+    by_name = {item["name"]: item for item in gen_items if item["is_active"]}
+    assert by_name["功能测试场景生成"]["category"] == "functional"
+    assert by_name["非功能测试场景生成"]["category"] == "non_functional"
+
+    review_items = client.get("/api/prompts", params={"type": "review"}).json()
+    assert review_items and all(item["category"] is None for item in review_items)
+
+    # Explicit category works regardless of template name.
+    created = client.post(
+        "/api/prompts",
+        json={
+            "name": "新债券压测模板",
+            "type": "generate",
+            "content": "压测与容量生成规范",
+            "category": "non_functional",
+        },
+    )
+    assert created.status_code == 200, created.text
+    created_body = created.json()
+    assert created_body["category"] == "non_functional"
+
+    nfr_list = client.get("/api/prompts", params={"category": "non_functional"}).json()
+    assert any(item["id"] == created_body["id"] for item in nfr_list)
+    assert all(item["category"] == "non_functional" for item in nfr_list)
+
+    # Fork inherits the source category.
+    forked = client.post(
+        f"/api/prompts/{created_body['id']}/fork",
+        json={"name": "新债券压测模板副本"},
+    )
+    assert forked.status_code == 200, forked.text
+    assert forked.json()["category"] == "non_functional"
+
+    # Category can be switched on update.
+    switched = client.put(
+        f"/api/prompts/{created_body['id']}",
+        json={"category": "functional"},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["category"] == "functional"
+
+    # Engine prompts reject category; invalid filter value returns 422.
+    bad_engine = client.post(
+        "/api/prompts",
+        json={
+            "name": "引擎评审",
+            "type": "review",
+            "content": "评审正文",
+            "category": "non_functional",
+        },
+    )
+    assert bad_engine.status_code == 422
+    assert client.get("/api/prompts", params={"category": "invalid"}).status_code == 422

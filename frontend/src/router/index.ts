@@ -130,6 +130,12 @@ const router = createRouter({
           meta: { title: '模型配置', description: '配置 OpenAI 兼容模型网关与默认模型', adminOnly: true, skipProjectGate: true },
         },
         {
+          path: 'dsh-settings',
+          name: 'dsh-settings',
+          component: () => import('../views/DshSettingsView.vue'),
+          meta: { title: 'DSH 配置', description: '配置本地 DSH 服务连接、鉴权与 Agent 对话参数', adminOnly: true, skipProjectGate: true },
+        },
+        {
           path: 'users',
           name: 'users',
           component: () => import('../views/UsersView.vue'),

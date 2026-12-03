@@ -369,6 +369,46 @@ def _migrate_0008_task_retrieval_runs(engine: Engine) -> None:
     TaskRetrievalRun.__table__.create(engine, checkfirst=True)
 
 
+def _migrate_0009_prompt_category(engine: Engine) -> None:
+    """Add category column to prompt_templates and backfill generate prompt categories."""
+    with engine.begin() as conn:
+        cols = conn.execute(text("PRAGMA table_info(prompt_templates)")).fetchall()
+        if not cols:
+            return
+        existing_cols = {str(row[1]) for row in cols}
+        if "category" not in existing_cols:
+            conn.execute(
+                text("ALTER TABLE prompt_templates ADD COLUMN category VARCHAR")
+            )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_prompt_templates_category "
+                "ON prompt_templates(category)"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = 'non_functional' "
+                "WHERE type = 'generate' "
+                "AND (category IS NULL OR TRIM(category) = '') "
+                "AND (LOWER(name) LIKE '%nfr%' OR name LIKE '%非功能%')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = 'functional' "
+                "WHERE type = 'generate' "
+                "AND (category IS NULL OR TRIM(category) = '')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = NULL "
+                "WHERE type != 'generate' AND category IS NOT NULL"
+            )
+        )
+
+
 VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
     ("0001_v2_refactor_baseline", "Record v2 refactor baseline", _noop_baseline_migration),
     (
@@ -405,6 +445,11 @@ VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
         "0008_task_retrieval_runs",
         "Add durable DSH retrieval execution records and active-run ownership",
         _migrate_0008_task_retrieval_runs,
+    ),
+    (
+        "0009_prompt_category",
+        "Add category column to prompt_templates and backfill generate prompt categories",
+        _migrate_0009_prompt_category,
     ),
 )
 

@@ -1552,3 +1552,191 @@ def delete_workspace(
     transport: Optional[httpx.BaseTransport] = None,
 ) -> bool:
     return gateway.delete_workspace(workspace_id, transport=transport)
+
+
+def _probe_error_from_response(response: httpx.Response) -> AgentGatewayError:
+    """Map a probe non-2xx response without tripping the global auth circuit breaker."""
+
+    status = int(response.status_code)
+    category = _STATUS_CATEGORY.get(status)
+    if category is None:
+        category = "http_error" if status >= 500 else "bad_response"
+    return AgentGatewayError(
+        _category_message(category, status),
+        category=category,
+        http_status=status,
+        retryable=status in _RETRYABLE_STATUS,
+    )
+
+
+def _probe_get(
+    base_url: str,
+    path: str,
+    *,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+    transport: Optional[httpx.BaseTransport],
+) -> Any:
+    url = base_url.rstrip("/") + "/" + path.lstrip("/")
+    resolved_transport = transport if transport is not None else default_transport()
+    with _create_client(url, timeout=timeout, transport=resolved_transport) as client:
+        try:
+            response = client.request("GET", url, headers=headers)
+        except httpx.TimeoutException:
+            raise AgentGatewayError(
+                _category_message("timeout"), category="timeout", retryable=True
+            ) from None
+        except httpx.HTTPError:
+            raise AgentGatewayError(
+                _category_message("network_error"), category="network_error", retryable=True
+            ) from None
+    if response.status_code >= 400:
+        raise _probe_error_from_response(response)
+    payload = _decode_json_body(response)
+    if isinstance(payload, Mapping):
+        if payload.get("ok") is False:
+            raise _probe_error_from_response(response)
+        if "ok" in payload and "data" in payload:
+            return payload.get("data")
+    return payload
+
+
+def _parse_probe_presets(payload: Any) -> list[dict[str, Any]]:
+    raw_items: Any = payload
+    if isinstance(payload, Mapping):
+        raw_items = payload.get("presets", [])
+    if not isinstance(raw_items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid:
+            continue
+        name = str(item.get("name") or "").strip() or None
+        desc = str(item.get("description") or "").strip() or None
+        result.append(
+            {
+                "id": pid,
+                "name": name,
+                "description": desc,
+                "is_default": bool(item.get("isDefault") or item.get("is_default")),
+            }
+        )
+    return result
+
+
+def _parse_probe_models(payload: Any) -> tuple[list[dict[str, Any]], Optional[str]]:
+    default_model: Optional[str] = None
+    raw_items: Any = payload
+    if isinstance(payload, Mapping):
+        dm = payload.get("defaultModel") or payload.get("default_model")
+        if isinstance(dm, Mapping):
+            provider = str(dm.get("provider") or "").strip()
+            model = str(dm.get("model") or dm.get("id") or "").strip()
+            if provider and model:
+                default_model = f"{provider}/{model}"
+            elif model:
+                default_model = model
+        elif isinstance(dm, str) and dm.strip():
+            default_model = dm.strip()
+        raw_items = payload.get("models", [])
+    if not isinstance(raw_items, list):
+        return [], default_model
+    models: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        provider = str(item.get("provider") or "").strip() or None
+        name = str(item.get("name") or "").strip() or None
+        models.append(
+            {
+                "id": mid,
+                "provider": provider,
+                "name": name,
+                "is_default": bool(item.get("isDefault") or item.get("is_default")),
+            }
+        )
+    return models, default_model
+
+
+def probe_connection(
+    base_url: str,
+    api_token: str = "",
+    *,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> dict[str, Any]:
+    """Probe a candidate DSH endpoint for connectivity, presets, and models.
+
+    Never mutates global config or trips the auth circuit breaker, and never
+    interpolates tokens, URLs, or raw upstream response text into messages.
+    """
+
+    cleaned_url = (base_url or "").strip().rstrip("/")
+    if not cleaned_url:
+        return {
+            "ok": False,
+            "message": _category_message("configuration"),
+            "category": "configuration",
+            "http_status": None,
+            "latency_ms": 0,
+            "presets": [],
+            "models": [],
+            "default_model": None,
+        }
+
+    headers = {"Accept": "application/json"}
+    token = (api_token or "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    timeout = httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0)
+    started = time.monotonic()
+
+    try:
+        presets_raw = _probe_get(
+            cleaned_url, "/presets", headers=headers, timeout=timeout, transport=transport
+        )
+        presets = _parse_probe_presets(presets_raw)
+    except AgentGatewayError as exc:
+        return {
+            "ok": False,
+            "message": str(exc),
+            "category": exc.category,
+            "http_status": exc.http_status,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "presets": [],
+            "models": [],
+            "default_model": None,
+        }
+
+    models: list[dict[str, Any]] = []
+    default_model: Optional[str] = None
+    models_warning = False
+    try:
+        models_raw = _probe_get(
+            cleaned_url, "/models", headers=headers, timeout=timeout, transport=transport
+        )
+        models, default_model = _parse_probe_models(models_raw)
+    except AgentGatewayError:
+        models_warning = True
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    message = (
+        f"连接成功：已发现 {len(presets)} 个预设（模型目录暂不可用）"
+        if models_warning
+        else f"连接成功：已发现 {len(presets)} 个预设、{len(models)} 个模型"
+    )
+    return {
+        "ok": True,
+        "message": message,
+        "category": None,
+        "http_status": 200,
+        "latency_ms": latency_ms,
+        "presets": presets,
+        "models": models,
+        "default_model": default_model,
+    }

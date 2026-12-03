@@ -957,6 +957,60 @@ def _reference_cases_text(session: Session, task_id: int, *, max_chars: int = 30
     return encoded
 
 
+_PRIOR_SCENARIO_SUMMARY_MAX_CHARS = 1800
+_PRIOR_SCENARIO_GOAL_MAX_CHARS = 60
+_GOAL_LINE_RE = re.compile(r"^\s*[-*]\s*验证目标[：:]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _summarize_generated_chunk(chunk_md: str, point: TestPoint) -> list[str]:
+    """Extract compact one-line summaries from a generated test-point chunk."""
+    text = (chunk_md or "").strip()
+    if not text:
+        return []
+    summaries: list[str] = []
+    for item in split_case_draft(text):
+        case_key = str(item.get("case_key") or "").strip()
+        title = str(item.get("title") or "").strip()
+        content_md = str(item.get("content_md") or "")
+        if not case_key and not title:
+            continue
+        goal_match = _GOAL_LINE_RE.search(content_md)
+        goal = goal_match.group(1).strip() if goal_match else ""
+        if len(goal) > _PRIOR_SCENARIO_GOAL_MAX_CHARS:
+            goal = goal[: _PRIOR_SCENARIO_GOAL_MAX_CHARS - 1].rstrip() + "…"
+        label = f"{case_key} {title}".strip()
+        if goal:
+            summaries.append(f"- {label}：{goal}")
+        else:
+            summaries.append(f"- {label}")
+    return summaries
+
+
+def _format_prior_scenario_summaries(
+    summaries: list[str] | None,
+    max_chars: int = _PRIOR_SCENARIO_SUMMARY_MAX_CHARS,
+) -> list[str]:
+    """Format accumulated prior scenario summaries within a strict character budget."""
+    if not summaries:
+        return []
+    kept: list[str] = []
+    total_chars = 0
+    for line in summaries:
+        cleaned = str(line or "").strip()
+        if not cleaned:
+            continue
+        added = len(cleaned) + (1 if kept else 0)
+        if kept and total_chars + added > max_chars:
+            kept.append("- …（更多前序场景已省略，仍须避免重复）")
+            break
+        if not kept and len(cleaned) > max_chars:
+            kept.append(cleaned[: max(1, max_chars - 1)].rstrip() + "…")
+            break
+        kept.append(cleaned)
+        total_chars += added
+    return kept
+
+
 def _build_point_generate_messages(
     system_prompt: str,
     requirement: Requirement,
@@ -967,6 +1021,7 @@ def _build_point_generate_messages(
     citations_text: str = "",
     reference_cases_text: str = "",
     other_points: list[TestPoint] | None = None,
+    prior_scenario_summaries: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build focused prompt messages for a single test point in the point-by-point pipeline."""
     tags = _focus_tags(requirement)
@@ -996,6 +1051,12 @@ def _build_point_generate_messages(
         user_parts.append("# 本任务其他测试点（禁止越界重复覆盖）")
         user_parts.extend(sibling_lines)
 
+    prior_lines = _format_prior_scenario_summaries(prior_scenario_summaries)
+    if prior_lines:
+        user_parts.append("")
+        user_parts.append("# 前序测试点已生成场景摘要（严禁重复，聚焦差异化分支）")
+        user_parts.extend(prior_lines)
+
     if citations_text.strip():
         user_parts.append("")
         user_parts.append("# 绑定的业务规则与引用证据")
@@ -1017,7 +1078,7 @@ def _build_point_generate_messages(
     user_parts.append(
         f"【场景数量规范】：{granularity_instruction}\n"
         f"请仅针对上述测试点【{point.stable_key} · {point.title}】生成对应的测试场景 Markdown。\n"
-        "【职责边界与防重复】：若上方列出了“本任务其他测试点”，严禁为了凑场景数量而越界覆盖其他测试点已承担的规则（如禁撤时段、未确认撤单、重复撤单等独立测试点）；若本测试点本身属于待确认/规则缺口类问题，或证据仅写明“按交易所业务规则/产品配置执行”，仅生成 1 条聚焦规则缺口的场景，预期只描述已有事实并标明待规则/配置明确后确认，严禁推定默认生效/不生效或编造系统记录待确认日志。\n"
+        "【职责边界与防重复】：若上方列出了“本任务其他测试点”或“前序测试点已生成场景摘要”，必须先核对已覆盖场景，严禁为了凑场景数量而重复前序相同的前置状态与预期断言，也不得越界覆盖其他测试点已承担的规则（如禁撤时段、未确认撤单、重复撤单等独立测试点）；若前序已覆盖基础主流程，本测试点应聚焦尚未覆盖的差异化分支、反向条件或临界边界。若本测试点本身属于待确认/规则缺口类问题，或证据仅写明“按交易所业务规则/产品配置执行”，仅生成 1 条聚焦规则缺口的场景，预期只描述已有事实并标明待规则/配置明确后确认，严禁推定默认生效/不生效或编造系统记录待确认日志。\n"
         f"【全局唯一编号要求】：为避免不同测试点之间产生重复编号冲突，本测试点下的场景必须统一采用 `## TC-{pt_num_part}-01`、`## TC-{pt_num_part}-02` ... 编号格式（如 `## TC-{pt_num_part}-01 场景标题`）。严禁所有测试点都从 TC-001 重新编号！\n"
         "【不涉及具体测试数据边界】：必须保留规则本身规定的时段（如 `9:15-9:25`）、阈值、比较符号（`>= / <`）和状态流转；严禁编造具体测试实例数据（账号、证券代码、具体申报价格/数量值、PBU 编号）或字段级/报文级断言；时段区间必须严格按证据排除禁撤阶段，触发与预期必须符合时间先后顺序。\n"
         "【证据引证红线】：严格只能引用本提示词上方【绑定的业务规则与引用证据】中明确列出的任务级引文编号（如 `[E1]`、`[E2]`、`[REQ]`），优先填写外部知识编号 `[E#]`，严禁重新从 `[E1]` 编号或虚构任何不存在的编号，正文中严禁保留未实例化的占位符 `[E#]`；引用法规细则时必须精准定位至最具体的最小执行条款。\n"

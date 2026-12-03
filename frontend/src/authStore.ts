@@ -46,6 +46,7 @@ export const useAuthStore = defineStore('auth', () => {
       'casegen:last-wiki-space-id',
       'casegen:nav-collapsed',
       'casegen:agent-list-collapsed',
+      'casegen:workbench-strategy',
     ]) localStorage.removeItem(key)
     resetProjectStoreState()
     useAgentChatStore().dispose()

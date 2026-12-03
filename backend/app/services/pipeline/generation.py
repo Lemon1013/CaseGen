@@ -30,6 +30,7 @@ from app.services.pipeline.context import (
     _link_draft_to_test_points,
     _normalize_point_chunk_case_keys,
     _reference_cases_text,
+    _summarize_generated_chunk,
 )
 from app.services.task_events import append_event
 from app.services.task_stream import task_stream
@@ -100,6 +101,7 @@ def run_point_by_point_generation(
 
     total_points = len(confirmed_points)
     point_chunks: list[str] = []
+    prior_scenario_summaries: list[str] = []
     seen_case_keys: set[str] = set()
     granularity = getattr(task, "generation_granularity", "standard") or "standard"
     used_lean_fallback = False
@@ -137,6 +139,7 @@ def run_point_by_point_generation(
             citations_text=pt_citations,
             reference_cases_text=reference_cases_text,
             other_points=sibling_points,
+            prior_scenario_summaries=prior_scenario_summaries,
         )
         _append_supplemental_context(pt_messages, supplemental_text)
 
@@ -234,6 +237,9 @@ def run_point_by_point_generation(
                 str(chunk).strip(), pt, seen_case_keys
             )
             point_chunks.append(normalized_chunk)
+            prior_scenario_summaries.extend(
+                _summarize_generated_chunk(normalized_chunk, pt)
+            )
             if idx < total_points and not stopped_after_call:
                 task_stream.delta(stream_task_id, "\n\n")
             append_event(
