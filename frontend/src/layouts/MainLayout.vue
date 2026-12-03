@@ -68,6 +68,7 @@ const systemItems = [
   { path: '/spaces', label: '项目管理', icon: Grid, adminOnly: true },
   { path: '/prompts', label: '提示词管理', icon: EditPen },
   { path: '/models', label: '模型配置', icon: Cpu, adminOnly: true },
+  { path: '/dsh-settings', label: 'DSH 配置', icon: Connection, adminOnly: true },
   { path: '/users', label: '用户管理', icon: UserFilled, adminOnly: true },
   { path: '/dashboard', label: '数据看板', icon: DataAnalysis, adminOnly: true },
 ]

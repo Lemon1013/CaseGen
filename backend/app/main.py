@@ -22,10 +22,12 @@ from app.api.knowledge_sources import router as knowledge_sources_router
 from app.api.agent_chat import router as agent_chat_router
 from app.api.users import router as users_router
 from app.api.dashboard import router as dashboard_router
+from app.api.dsh_settings import router as dsh_settings_router
 from app import config
 from app.config import ensure_data_dirs
 from app.db import get_engine, init_db
 from app.services.auth import get_user_for_token
+from app.services.dsh_settings import apply_dsh_settings
 from app.services.permissions import current_user, is_admin, snapshot_user
 from app.services.prompts_seed import seed_default_prompts
 from app.services.task_jobs import recover_generation_jobs
@@ -65,6 +67,7 @@ def create_app() -> FastAPI:
     init_db()
     with Session(get_engine()) as session:
         seed_default_prompts(session)
+        apply_dsh_settings(session)
     recover_generation_jobs()
 
     app = FastAPI(title="CaseGen API", version="0.1.0")
@@ -253,6 +256,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_sources_router)
     app.include_router(users_router)
     app.include_router(dashboard_router)
+    app.include_router(dsh_settings_router)
     # Agent plane (line A).  Registered last so its /api/agent prefix can never
     # shadow an existing route, and before the SPA catch-all mount.
     app.include_router(agent_chat_router)
