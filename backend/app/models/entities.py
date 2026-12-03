@@ -53,6 +53,9 @@ class PromptTemplate(SQLModel, table=True):
         index=True,
         sa_column_kwargs={"server_default": "system"},
     )  # "system" | "shared" | "private"
+    # Applicable scenario category for `generate` prompts: "functional" | "non_functional".
+    # Engine prompt types leave this as None.
+    category: Optional[str] = Field(default=None, index=True)
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow, sa_column_kwargs={"onupdate": _utcnow})
 

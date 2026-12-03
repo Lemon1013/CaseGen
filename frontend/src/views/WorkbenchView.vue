@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listModels, MODELS_UPDATED_EVENT, type ModelConfig } from '../api/models'
@@ -37,6 +37,9 @@ function formatKnowledgeSourceName(item: { name: string; external_project_name?:
 }
 
 type GenerationGranularity = 'compact' | 'standard' | 'detailed'
+type StrategyPreset = 'functional' | 'non_functional'
+
+const WORKBENCH_STRATEGY_STORAGE_KEY = 'casegen:workbench-strategy'
 
 const granularityOptions: Array<{
   value: GenerationGranularity
@@ -74,18 +77,143 @@ const granularityOptions: Array<{
   },
 ]
 
-const dimensionOptions: Array<[string, string]> = [
+const functionalDimensionOptions: Array<[string, string]> = [
   ['positive', '正向'], ['negative', '反向'], ['boundary', '边界'],
+]
+const nonFunctionalDimensionOptions: Array<[string, string]> = [
   ['permission', '权限'], ['security', '安全'], ['compatibility', '兼容性'],
-  ['performance', '性能'], ['recovery', '恢复'], ['usability', '可用性'],
+  ['performance', '性能'], ['capacity', '容量'], ['reliability', '可靠性'],
+  ['disaster_recovery', '灾备'], ['recovery', '恢复'], ['usability', '可用性'],
+]
+const dimensionOptions: Array<[string, string]> = [
+  ...functionalDimensionOptions,
+  ...nonFunctionalDimensionOptions,
 ]
 const dimensionLabelMap = new Map(dimensionOptions)
+const validDimensionSet = new Set(dimensionOptions.map(([key]) => key))
+
+const strategyPresetOptions: Array<{
+  value: StrategyPreset
+  label: string
+  badge: string
+  summary: string
+  defaultDimensions: string[]
+}> = [
+  {
+    value: 'functional',
+    label: '功能测试',
+    badge: '[ FUNC ]',
+    summary: '默认正向、反向、边界与功能生成 Prompt',
+    defaultDimensions: functionalDimensionOptions.map(([key]) => key),
+  },
+  {
+    value: 'non_functional',
+    label: '非功能测试',
+    badge: '[ NFR ]',
+    summary: '默认性能、容量、可靠性、灾备、恢复、可用性与非功能 Prompt',
+    defaultDimensions: [
+      'performance',
+      'capacity',
+      'reliability',
+      'disaster_recovery',
+      'recovery',
+      'usability',
+    ],
+  },
+]
+
+interface StoredWorkbenchStrategy {
+  preset?: StrategyPreset
+  generation_granularity?: GenerationGranularity
+  test_dimensions?: string[]
+  prompt_template_id?: number | null
+  auto_review?: boolean
+  preset_prompts?: Partial<Record<StrategyPreset, number | null>>
+}
+
+function getStrategyPresetOption(preset: StrategyPreset) {
+  return strategyPresetOptions.find((item) => item.value === preset) || strategyPresetOptions[0]
+}
+
+function isSystemPrompt(row: PromptTemplate) {
+  return row.visibility === 'system' || !row.visibility
+}
+
+function isNfrPrompt(row: PromptTemplate) {
+  return row.category === 'non_functional'
+}
+
+function promptMatchesPreset(row: PromptTemplate, preset: StrategyPreset) {
+  return preset === 'non_functional' ? isNfrPrompt(row) : !isNfrPrompt(row)
+}
+
+function resolveDefaultPromptForPreset(preset: StrategyPreset, list: PromptTemplate[]): PromptTemplate | null {
+  if (!list.length) return null
+  if (preset === 'non_functional') {
+    return (
+      list.find((row) => isNfrPrompt(row) && (row.name === '非功能测试场景生成' || row.name === 'default_generate_nfr') && isSystemPrompt(row))
+      ?? list.find((row) => isNfrPrompt(row) && isSystemPrompt(row))
+      ?? list.find((row) => isNfrPrompt(row))
+      ?? resolveDefaultPromptForPreset('functional', list)
+    )
+  }
+  return (
+    list.find((row) => !isNfrPrompt(row) && (row.name === '功能测试场景生成' || row.name === 'default_generate') && isSystemPrompt(row))
+    ?? list.find((row) => !isNfrPrompt(row) && isSystemPrompt(row))
+    ?? list.find((row) => !isNfrPrompt(row))
+    ?? list[0]
+    ?? null
+  )
+}
+
+function readStoredStrategy(): StoredWorkbenchStrategy | null {
+  try {
+    const raw = window.localStorage?.getItem(WORKBENCH_STRATEGY_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    return parsed as StoredWorkbenchStrategy
+  } catch {
+    return null
+  }
+}
+
+const storedStrategy = readStoredStrategy()
+const initialPreset: StrategyPreset =
+  storedStrategy?.preset === 'functional' || storedStrategy?.preset === 'non_functional'
+    ? storedStrategy.preset
+    : 'functional'
+const initialGranularity: GenerationGranularity =
+  storedStrategy?.generation_granularity === 'compact'
+  || storedStrategy?.generation_granularity === 'standard'
+  || storedStrategy?.generation_granularity === 'detailed'
+    ? storedStrategy.generation_granularity
+    : 'standard'
+const restoredDimensions = Array.isArray(storedStrategy?.test_dimensions)
+  ? storedStrategy.test_dimensions.filter((item): item is string => typeof item === 'string' && validDimensionSet.has(item))
+  : []
+const initialDimensions = restoredDimensions.length > 0
+  ? Array.from(new Set(restoredDimensions))
+  : [...getStrategyPresetOption(initialPreset).defaultDimensions]
+
+const strategyPreset = ref<StrategyPreset>(initialPreset)
+const presetPrompts = reactive<Partial<Record<StrategyPreset, number | null>>>({
+  functional: typeof storedStrategy?.preset_prompts?.functional === 'number'
+    ? storedStrategy.preset_prompts.functional
+    : undefined,
+  non_functional: typeof storedStrategy?.preset_prompts?.non_functional === 'number'
+    ? storedStrategy.preset_prompts.non_functional
+    : undefined,
+})
+let strategyHydrated = false
+let userInteractedStrategy = false
+
 const form = reactive({
   title: '', description: '', focusText: '', model_id: null as number | null,
-  prompt_template_id: null as number | null, auto_review: false,
+  prompt_template_id: null as number | null, auto_review: Boolean(storedStrategy?.auto_review),
   requirement_id: null as number | null,
-  generation_granularity: 'standard' as GenerationGranularity,
-  test_dimensions: ['positive', 'negative', 'boundary'] as string[],
+  generation_granularity: initialGranularity,
+  test_dimensions: initialDimensions,
   source_filename: null as string | null,
 })
 const importingDoc = ref(false)
@@ -93,28 +221,124 @@ const docDragOver = ref(false)
 const docFileInput = ref<HTMLInputElement | null>(null)
 const importedAutoTitle = ref<string | null>(null)
 const MAX_IMPORT_CHARS = 20000
+const selectedPresetOption = computed(() => getStrategyPresetOption(strategyPreset.value))
 const selectedGranularity = computed(() => granularityOptions.find((item) => item.value === form.generation_granularity) || granularityOptions[1])
 const dimensionSummary = computed(() => form.test_dimensions.map((value) => dimensionLabelMap.get(value) || value).join('、') || '未选择')
+const currentPresetDefaultPrompt = computed(() => resolveDefaultPromptForPreset(strategyPreset.value, prompts.value))
+const selectedPromptRow = computed(() => prompts.value.find((row) => row.id === form.prompt_template_id) ?? null)
+const mismatchedRecommendedPrompt = computed(() => {
+  const current = selectedPromptRow.value
+  const recommended = currentPresetDefaultPrompt.value
+  if (!current || !recommended || current.id === recommended.id) return null
+  if (promptMatchesPreset(current, strategyPreset.value)) return null
+  if (!promptMatchesPreset(recommended, strategyPreset.value)) return null
+  return recommended
+})
+const isPresetCustomized = computed(() => {
+  const defaultDims = selectedPresetOption.value.defaultDimensions
+  const dimsChanged =
+    form.test_dimensions.length !== defaultDims.length
+    || defaultDims.some((dim) => !form.test_dimensions.includes(dim))
+  if (dimsChanged) return true
+  const defaultPromptId = currentPresetDefaultPrompt.value?.id ?? null
+  if (prompts.value.length > 0 && form.prompt_template_id !== defaultPromptId) return true
+  return false
+})
 const promptGroups = computed(() => {
+  const sortByPresetMatch = (items: PromptTemplate[]) => [
+    ...items.filter((row) => promptMatchesPreset(row, strategyPreset.value)),
+    ...items.filter((row) => !promptMatchesPreset(row, strategyPreset.value)),
+  ]
   const groups: Array<{ key: string; label: string; items: PromptTemplate[] }> = [
     {
       key: 'system',
       label: '系统预置',
-      items: prompts.value.filter((row) => row.visibility === 'system' || !row.visibility),
+      items: sortByPresetMatch(prompts.value.filter((row) => isSystemPrompt(row))),
     },
     {
       key: 'private',
       label: '我的模板',
-      items: prompts.value.filter((row) => row.visibility === 'private'),
+      items: sortByPresetMatch(prompts.value.filter((row) => row.visibility === 'private')),
     },
     {
       key: 'shared',
       label: '团队共享',
-      items: prompts.value.filter((row) => row.visibility === 'shared'),
+      items: sortByPresetMatch(prompts.value.filter((row) => row.visibility === 'shared')),
     },
   ]
   return groups.filter((group) => group.items.length > 0)
 })
+
+function persistWorkbenchStrategy() {
+  if (!strategyHydrated) return
+  try {
+    const payload: StoredWorkbenchStrategy = {
+      preset: strategyPreset.value,
+      generation_granularity: form.generation_granularity,
+      test_dimensions: [...form.test_dimensions],
+      prompt_template_id: form.prompt_template_id,
+      auto_review: form.auto_review,
+      preset_prompts: {
+        functional: presetPrompts.functional ?? null,
+        non_functional: presetPrompts.non_functional ?? null,
+      },
+    }
+    window.localStorage?.setItem(WORKBENCH_STRATEGY_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // 忽略存储配额或隐私模式异常
+  }
+}
+
+function selectStrategyPreset(preset: StrategyPreset) {
+  if (strategyPreset.value === preset) return
+  userInteractedStrategy = true
+  strategyPreset.value = preset
+  form.test_dimensions = [...getStrategyPresetOption(preset).defaultDimensions]
+  const rememberedPromptId = presetPrompts[preset]
+  const validRemembered =
+    typeof rememberedPromptId === 'number'
+    && prompts.value.some((row) => row.id === rememberedPromptId)
+  if (validRemembered) {
+    form.prompt_template_id = rememberedPromptId
+  } else {
+    form.prompt_template_id = resolveDefaultPromptForPreset(preset, prompts.value)?.id ?? null
+  }
+}
+
+function resetCurrentPresetDefaults() {
+  userInteractedStrategy = true
+  form.test_dimensions = [...selectedPresetOption.value.defaultDimensions]
+  const defaultPromptId = currentPresetDefaultPrompt.value?.id ?? null
+  form.prompt_template_id = defaultPromptId
+  presetPrompts[strategyPreset.value] = defaultPromptId
+}
+
+function onPromptTemplateChange(value: number | null | undefined) {
+  userInteractedStrategy = true
+  presetPrompts[strategyPreset.value] = typeof value === 'number' ? value : null
+}
+
+function applyRecommendedPrompt() {
+  const target = mismatchedRecommendedPrompt.value
+  if (!target) return
+  userInteractedStrategy = true
+  form.prompt_template_id = target.id
+  presetPrompts[strategyPreset.value] = target.id
+}
+
+watch(
+  [
+    strategyPreset,
+    () => form.generation_granularity,
+    () => form.test_dimensions,
+    () => form.prompt_template_id,
+    () => form.auto_review,
+  ],
+  () => {
+    persistWorkbenchStrategy()
+  },
+  { deep: true },
+)
 
 function formatPromptOptionLabel(row: PromptTemplate) {
   const base = `${row.name} (v${row.version})`
@@ -137,11 +361,31 @@ async function loadOptions() {
     models.value = modelsRows
     prompts.value = promptRows.filter((row) => row.is_active)
     form.model_id = modelsRows.find((row) => row.is_default)?.id ?? null
-    const defaultPrompt =
-      prompts.value.find((row) => row.visibility === 'system' || !row.visibility) ??
-      prompts.value[0] ??
-      null
-    form.prompt_template_id = defaultPrompt?.id ?? null
+
+    const validPromptIds = new Set(prompts.value.map((row) => row.id))
+    for (const key of ['functional', 'non_functional'] as const) {
+      const remembered = presetPrompts[key]
+      if (typeof remembered === 'number' && !validPromptIds.has(remembered)) {
+        presetPrompts[key] = null
+      }
+    }
+
+    const storedPromptId = storedStrategy?.prompt_template_id
+    if (!userInteractedStrategy && typeof storedPromptId === 'number' && validPromptIds.has(storedPromptId)) {
+      form.prompt_template_id = storedPromptId
+      if (presetPrompts[strategyPreset.value] == null) {
+        presetPrompts[strategyPreset.value] = storedPromptId
+      }
+    } else if (!userInteractedStrategy || form.prompt_template_id == null || !validPromptIds.has(form.prompt_template_id)) {
+      const rememberedForPreset = presetPrompts[strategyPreset.value]
+      if (typeof rememberedForPreset === 'number' && validPromptIds.has(rememberedForPreset)) {
+        form.prompt_template_id = rememberedForPreset
+      } else {
+        form.prompt_template_id = resolveDefaultPromptForPreset(strategyPreset.value, prompts.value)?.id ?? null
+      }
+    }
+    strategyHydrated = true
+    persistWorkbenchStrategy()
     requirements.value = reqRows
   } catch (e) { ElMessage.error(`加载选项失败：${(e as Error).message}`) }
 }
@@ -369,7 +613,31 @@ onUnmounted(() => {
           </div>
         </el-form>
       </el-card>
-      <el-card shadow="never" class="block strategy-card"><template #header>生成策略</template><el-form label-position="top">
+      <el-card shadow="never" class="block strategy-card"><template #header>
+        <div class="strategy-card-header">
+          <span>生成策略</span>
+          <el-button v-if="isPresetCustomized" link type="primary" size="small" @click="resetCurrentPresetDefaults">恢复{{ selectedPresetOption.label }}默认</el-button>
+        </div>
+      </template><el-form label-position="top">
+        <el-form-item label="测试类型预设">
+          <div class="preset-options" role="group" aria-label="测试类型预设">
+            <button
+              v-for="item in strategyPresetOptions"
+              :key="item.value"
+              type="button"
+              class="preset-card"
+              :class="{ selected: strategyPreset === item.value }"
+              :aria-pressed="strategyPreset === item.value"
+              @click="selectStrategyPreset(item.value)"
+            >
+              <div class="preset-card-top">
+                <strong>{{ item.label }}</strong>
+                <span class="preset-code">{{ item.badge }}</span>
+              </div>
+              <span class="preset-summary">{{ item.summary }}</span>
+            </button>
+          </div>
+        </el-form-item>
         <el-form-item label="生成粒度">
           <div class="granularity-field">
             <div class="granularity-options" role="group" aria-label="生成粒度">
@@ -398,7 +666,22 @@ onUnmounted(() => {
             </p>
           </div>
         </el-form-item>
-        <el-form-item label="通用测试维度"><el-checkbox-group v-model="form.test_dimensions" class="dimensions"><el-checkbox v-for="item in dimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox></el-checkbox-group></el-form-item>
+        <el-form-item label="通用测试维度">
+          <el-checkbox-group v-model="form.test_dimensions" class="dimensions-grouped">
+            <div class="dimension-group">
+              <div class="dimension-group-label">功能维度</div>
+              <div class="dimensions">
+                <el-checkbox v-for="item in functionalDimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox>
+              </div>
+            </div>
+            <div class="dimension-group dimension-group--nfr">
+              <div class="dimension-group-label">非功能维度</div>
+              <div class="dimensions">
+                <el-checkbox v-for="item in nonFunctionalDimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox>
+              </div>
+            </div>
+          </el-checkbox-group>
+        </el-form-item>
         <el-form-item label="外部知识库">
           <div v-if="knowledgeSourceCount > 0" class="knowledge-status-box knowledge-status-box--ready">
             <span>当前项目已配置 <strong>{{ knowledgeSourceCount }}</strong> 个外部知识库，检索阶段将自动命中并注入引用：</span>
@@ -425,29 +708,40 @@ onUnmounted(() => {
         <div class="strategy-model-fields">
         <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
         <el-form-item label="生成 Prompt">
-          <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%">
-            <el-option-group
-              v-for="group in promptGroups"
-              :key="group.key"
-              :label="group.label"
-            >
-              <el-option
-                v-for="row in group.items"
-                :key="row.id"
-                :label="formatPromptOptionLabel(row)"
-                :value="row.id"
+          <div class="prompt-select-wrap">
+            <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%" @change="onPromptTemplateChange">
+              <el-option-group
+                v-for="group in promptGroups"
+                :key="group.key"
+                :label="group.label"
               >
-                <div class="prompt-option-row">
-                  <span class="prompt-option-name">
-                    {{ row.name }} <small class="prompt-option-ver">v{{ row.version }}</small>
-                  </span>
-                  <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
-                    @{{ row.owner_username }}
-                  </span>
-                </div>
-              </el-option>
-            </el-option-group>
-          </el-select>
+                <el-option
+                  v-for="row in group.items"
+                  :key="row.id"
+                  :label="formatPromptOptionLabel(row)"
+                  :value="row.id"
+                >
+                  <div class="prompt-option-row">
+                    <span class="prompt-option-name">
+                      {{ row.name }} <small class="prompt-option-ver">v{{ row.version }}</small>
+                    </span>
+                    <span class="prompt-option-meta">
+                      <span class="prompt-kind-tag" :class="isNfrPrompt(row) ? 'prompt-kind-tag--nfr' : 'prompt-kind-tag--func'">
+                        {{ isNfrPrompt(row) ? '非功能' : '功能' }}
+                      </span>
+                      <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
+                        @{{ row.owner_username }}
+                      </span>
+                    </span>
+                  </div>
+                </el-option>
+              </el-option-group>
+            </el-select>
+            <div v-if="mismatchedRecommendedPrompt" class="prompt-mismatch-hint">
+              <span>当前模板偏向{{ strategyPreset === 'non_functional' ? '功能' : '非功能' }}场景</span>
+              <el-button link type="primary" size="small" @click="applyRecommendedPrompt">切换为 {{ mismatchedRecommendedPrompt.name }}</el-button>
+            </div>
+          </div>
         </el-form-item>
         </div>
         <div class="auto-review-row">
@@ -460,6 +754,7 @@ onUnmounted(() => {
       <div class="submit-summary">
         <div class="summary-selection">
           <strong>提交摘要</strong>
+          <span>{{ selectedPresetOption.label }}</span>
           <span>{{ selectedGranularity.label }}粒度</span>
           <span>{{ dimensionSummary }}</span>
         </div>
@@ -615,8 +910,89 @@ small,
   gap: 8px;
 }
 
+.strategy-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .strategy-card :deep(.el-form-item) {
   margin-bottom: 16px;
+}
+
+.preset-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  appearance: none;
+  border: 1px solid #e4e4e7;
+  border-radius: var(--cg-radius-sm);
+  background: var(--cg-surface);
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.preset-card:hover {
+  border-color: #10b981;
+}
+
+.preset-card:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 2px;
+}
+
+.preset-card.selected {
+  border-color: #10b981;
+  background: #ecfdf5;
+  box-shadow: inset 0 0 0 1px #10b981, 0 1px 3px rgba(16, 185, 129, 0.08);
+}
+
+.preset-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preset-card-top strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--cg-text);
+}
+
+.preset-code {
+  font-family: var(--cg-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #71717a;
+  letter-spacing: 0.04em;
+}
+
+.preset-card.selected .preset-code {
+  color: #059669;
+}
+
+.preset-summary {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cg-text-muted);
+}
+
+.preset-card.selected .preset-summary {
+  color: #065f46;
 }
 
 .strategy-model-fields {
@@ -902,6 +1278,31 @@ small,
   line-height: 1.6;
 }
 
+.dimensions-grouped {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.dimension-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dimension-group--nfr {
+  padding-top: 8px;
+  border-top: 1px dashed #e4e4e7;
+}
+
+.dimension-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cg-text-muted);
+  line-height: 1.3;
+}
+
 .dimensions {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -937,6 +1338,10 @@ small,
   margin-top: 6px;
 }
 
+.prompt-select-wrap {
+  width: 100%;
+}
+
 .prompt-option-row {
   display: flex;
   align-items: center;
@@ -958,11 +1363,47 @@ small,
   color: var(--cg-text-muted);
 }
 
+.prompt-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.prompt-kind-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.prompt-kind-tag--func {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.prompt-kind-tag--nfr {
+  background: #fffbeb;
+  color: #b45309;
+}
+
 .prompt-option-author {
   flex-shrink: 0;
   font-family: var(--cg-font-mono);
   font-size: 11.5px;
   color: var(--cg-text-muted);
+}
+
+.prompt-mismatch-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b45309;
 }
 
 .submit-bar {
@@ -1022,6 +1463,11 @@ small,
 
   .step-item {
     padding: 8px 12px;
+  }
+
+  .preset-options {
+    grid-template-columns: 1fr;
+    gap: 8px;
   }
 
   .strategy-model-fields {

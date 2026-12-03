@@ -16,7 +16,9 @@ from app.services.prompt_permissions import (
     resolve_prompt_actor,
 )
 from app.services.prompts_seed import (
+    DEFAULT_GENERATE_PROMPT_CATEGORY,
     MULTI_ACTIVE_PROMPT_TYPES,
+    PROMPT_CATEGORIES,
     PROMPT_TYPES,
     PROMPT_VISIBILITIES,
     USER_MANAGEABLE_PROMPT_TYPES,
@@ -72,6 +74,15 @@ def _load_owner_usernames(session: Session, rows: list[PromptTemplate]) -> dict[
     return {int(uid): str(username) for uid, username in pairs if uid is not None}
 
 
+def _normalize_prompt_category(prompt_type: str, category: Optional[str]) -> Optional[str]:
+    if prompt_type != "generate":
+        return None
+    normalized = (category or "").strip()
+    if normalized in PROMPT_CATEGORIES:
+        return normalized
+    return DEFAULT_GENERATE_PROMPT_CATEGORY
+
+
 def _to_prompt_out(
     row: PromptTemplate,
     user: Identity | None,
@@ -95,6 +106,7 @@ def _to_prompt_out(
         owner_user_id=row.owner_user_id,
         owner_username=owner_username,
         visibility=visibility,
+        category=_normalize_prompt_category(row.type, row.category),
         can_edit=manageable,
         can_delete=manageable,
         can_fork=forkable,
@@ -108,12 +120,18 @@ def list_prompts(
     request: Request,
     type: Optional[str] = Query(default=None),
     visibility: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
     session: Session = Depends(get_session),
 ) -> list[PromptOut]:
     if visibility and visibility not in PROMPT_VISIBILITIES:
         raise HTTPException(
             status_code=422,
             detail=f"Invalid prompt visibility: {visibility}",
+        )
+    if category and category not in PROMPT_CATEGORIES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid prompt category: {category}",
         )
     stmt = (
         select(PromptTemplate)
@@ -124,6 +142,8 @@ def list_prompts(
         stmt = stmt.where(PromptTemplate.type == type)
     if visibility:
         stmt = stmt.where(PromptTemplate.visibility == visibility)
+    if category:
+        stmt = stmt.where(PromptTemplate.type == "generate", PromptTemplate.category == category)
     user = current_user(request)
     rows = [row for row in session.exec(stmt).all() if can_view_prompt(row, user)]
     owner_usernames = _load_owner_usernames(session, rows)
@@ -156,8 +176,14 @@ def create_prompt(
                 status_code=422,
                 detail="System engine prompts must use visibility='system'",
             )
+        if body.category is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="Only generate prompts support category",
+            )
         visibility = "system"
         owner_user_id: Optional[int] = None
+        category: Optional[str] = None
     else:
         if not effective_admin:
             if effective_user_id is None:
@@ -182,6 +208,7 @@ def create_prompt(
                 else:
                     visibility = requested_vis
                     owner_user_id = effective_user_id
+        category = _normalize_prompt_category(body.type, body.category)
 
     if body.is_active:
         _deactivate_active_prompts(session, body.type)
@@ -193,6 +220,7 @@ def create_prompt(
         is_active=body.is_active,
         owner_user_id=owner_user_id,
         visibility=visibility,
+        category=category,
     )
     session.add(row)
     try:
@@ -238,6 +266,11 @@ def update_prompt(
 
     effective_admin, effective_user_id = resolve_prompt_actor(user)
     data = body.model_dump(exclude_unset=True, exclude_none=True)
+    if "category" in data and row.type != "generate":
+        raise HTTPException(
+            status_code=422,
+            detail="Only generate prompts support category",
+        )
     current_visibility = (row.visibility or "system").strip() or "system"
 
     new_owner_user_id = row.owner_user_id
@@ -429,6 +462,7 @@ def fork_prompt(
         is_active=True,
         owner_user_id=owner_user_id,
         visibility=visibility,
+        category=_normalize_prompt_category("generate", row.category),
     )
     session.add(forked)
     session.commit()

@@ -89,9 +89,16 @@ def _focus_tags(requirement: Requirement) -> list[str]:
 
 
 def _resolve_default_generate_prompt(session: Session) -> Optional[PromptTemplate]:
-    """Resolve default active generate prompt: system first, then shared; never private."""
+    """Resolve default active generate prompt: system first, then shared; never private.
+
+    Specialized bundled templates (e.g. ``default_generate_nfr``) stay active for
+    explicit per-task selection, but fall back behind ``default_generate`` and
+    custom system templates when a task omits ``prompt_template_id``.
+    """
+    from app.services.prompts_seed import EXTRA_BUNDLED_PROMPT_NAMES
+
     for vis in ("system", "shared"):
-        row = session.exec(
+        rows = session.exec(
             select(PromptTemplate)
             .where(
                 PromptTemplate.type == "generate",
@@ -99,9 +106,18 @@ def _resolve_default_generate_prompt(session: Session) -> Optional[PromptTemplat
                 PromptTemplate.is_active == True,  # noqa: E712
             )
             .order_by(col(PromptTemplate.updated_at).desc(), col(PromptTemplate.id).desc())
-        ).first()
-        if row is not None:
-            return row
+        ).all()
+        if rows:
+            primary = next(
+                (
+                    row
+                    for row in rows
+                    if row.category != "non_functional"
+                    and row.name not in EXTRA_BUNDLED_PROMPT_NAMES
+                ),
+                None,
+            )
+            return primary if primary is not None else rows[0]
     return None
 
 

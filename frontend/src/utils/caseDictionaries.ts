@@ -81,6 +81,9 @@ export const DIMENSION_LABELS: Record<string, string> = {
   security: '安全',
   compatibility: '兼容性',
   performance: '性能',
+  capacity: '容量',
+  reliability: '可靠性',
+  disaster_recovery: '灾备',
   recovery: '恢复',
   usability: '可用性',
 }
@@ -93,6 +96,9 @@ export const DIMENSION_TAG_TYPES: Record<string, DimensionTagType> = {
   security: 'info',
   compatibility: 'info',
   performance: 'info',
+  capacity: 'info',
+  reliability: 'warning',
+  disaster_recovery: 'warning',
   recovery: 'info',
   usability: 'info',
 }

@@ -9,8 +9,11 @@ import {
   forkPrompt,
   isEnginePromptType,
   listPrompts,
+  PROMPT_CATEGORY_OPTIONS,
   PROMPT_TYPE_OPTIONS,
+  promptCategoryLabel,
   updatePrompt,
+  type PromptCategory,
   type PromptTemplate,
   type PromptVisibility,
 } from '../api/prompts'
@@ -38,6 +41,7 @@ const form = reactive({
   name: '',
   type: 'generate',
   visibility: 'private' as PromptVisibility,
+  category: 'functional' as PromptCategory,
   content: '',
   is_active: true,
 })
@@ -83,6 +87,10 @@ function visibilityBadgeClass(visibility: PromptVisibility): string {
   if (visibility === 'system') return 'vis-badge--system'
   if (visibility === 'shared') return 'vis-badge--shared'
   return 'vis-badge--private'
+}
+
+function categoryBadgeClass(category?: string | null): string {
+  return category === 'non_functional' ? 'cat-pill--nfr' : 'cat-pill--func'
 }
 
 function typeLabel(type: string): string {
@@ -191,6 +199,7 @@ function syncFormFromPrompt(row: PromptTemplate) {
   form.name = row.name
   form.type = row.type
   form.visibility = isEnginePromptType(row.type) ? 'system' : (row.visibility || 'system')
+  form.category = row.category === 'non_functional' ? 'non_functional' : 'functional'
   form.content = row.content
   form.is_active = row.is_active
 }
@@ -221,6 +230,7 @@ function startCreate() {
     form.visibility = 'system'
   }
   form.content = ''
+  form.category = 'functional'
   form.is_active = true
 }
 
@@ -289,15 +299,20 @@ async function save() {
   const resolvedVisibility: PromptVisibility = isEnginePromptType(form.type)
     ? 'system'
     : form.visibility
+  const resolvedType = isCreateMode.value ? (isAdmin.value ? form.type : 'generate') : (selected.value?.type ?? form.type)
+  const resolvedCategory: PromptCategory | undefined = resolvedType === 'generate'
+    ? form.category
+    : undefined
 
   try {
     if (isCreateMode.value) {
       const created = await createPrompt({
         name: form.name.trim(),
-        type: isAdmin.value ? form.type : 'generate',
+        type: resolvedType,
         content: form.content,
         is_active: form.is_active,
         visibility: resolvedVisibility,
+        ...(resolvedCategory ? { category: resolvedCategory } : {}),
       })
       ElMessage.success('已创建提示词')
       isCreateMode.value = false
@@ -308,6 +323,7 @@ async function save() {
         content: form.content,
         is_active: form.is_active,
         visibility: resolvedVisibility,
+        ...(resolvedCategory ? { category: resolvedCategory } : {}),
       })
       ElMessage.success('已保存')
       await load(updated.id, { fallbackScope: 'all' })
@@ -504,6 +520,13 @@ onMounted(() => {
                 {{ visibilityBadgeText(row) }}
               </span>
               <span v-if="isAdmin" class="type-pill">{{ shortTypeLabel(row.type) }}</span>
+              <span
+                v-if="row.type === 'generate'"
+                class="cat-pill"
+                :class="categoryBadgeClass(row.category)"
+              >
+                {{ promptCategoryLabel(row.category) }}
+              </span>
               <span class="ver-pill">v{{ row.version }}</span>
             </div>
           </button>
@@ -591,6 +614,30 @@ onMounted(() => {
                   :value="opt.value"
                 />
               </el-select>
+            </el-form-item>
+
+            <el-form-item v-if="!isCurrentEngineType" label="适用分类" :required="!isReadonly">
+              <div class="visibility-field">
+                <template v-if="isReadonly && selected">
+                  <span class="cat-pill" :class="categoryBadgeClass(selected.category)">
+                    {{ promptCategoryLabel(selected.category) }}
+                  </span>
+                </template>
+                <template v-else>
+                  <el-radio-group v-model="form.category">
+                    <el-radio
+                      v-for="opt in PROMPT_CATEGORY_OPTIONS"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </el-radio>
+                  </el-radio-group>
+                  <div class="field-hint">
+                    用于「新建场景设计」页中功能 / 非功能策略预设的自动匹配与分类标记。
+                  </div>
+                </template>
+              </div>
             </el-form-item>
 
             <el-form-item label="可见性" :required="!isReadonly">
@@ -860,6 +907,26 @@ onMounted(() => {
   border-radius: 4px;
   background: #f4f4f5;
   color: var(--cg-text-secondary);
+}
+
+.cat-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 4px;
+  line-height: 18px;
+}
+
+.cat-pill--func {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.cat-pill--nfr {
+  background: #fffbeb;
+  color: #b45309;
 }
 
 .ver-pill {

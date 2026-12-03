@@ -27,6 +27,9 @@ TEST_DIMENSIONS = (
     "security",
     "compatibility",
     "performance",
+    "capacity",
+    "reliability",
+    "disaster_recovery",
     "recovery",
     "usability",
 )
