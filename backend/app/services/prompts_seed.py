@@ -63,7 +63,7 @@ def _bundled_primary_names(ptype: str) -> frozenset[str]:
 
 # Bump this only when the bundled prompt contract changes. Recognized v1 hashes
 # let existing installations upgrade without replacing a user-created prompt.
-BUNDLED_PROMPT_VERSION = 15
+BUNDLED_PROMPT_VERSION = 16
 _LEGACY_DEFAULT_HASHES: dict[str, frozenset[str]] = {
     "generate": frozenset(
         {
@@ -72,6 +72,7 @@ _LEGACY_DEFAULT_HASHES: dict[str, frozenset[str]] = {
             "eabd30ec9639b5d445ad766c1161e24b583625c0c50841214694475251d9eb22",
             "3667be45f73772fd22cf07b360087136c48f3bfc829b2b5c8b99e788c6a9077a",
             "4783ee7706ff2abfbd70f3f63f238f26e071763ba43f29e158a67585d556eb48",
+            "6f418c2f85a6b4acac39ff6a9ef2626363adcdb8e1cdc2f4df85fc660bb991b9",
         }
     ),
     "review": frozenset(
@@ -89,6 +90,7 @@ _LEGACY_DEFAULT_HASHES: dict[str, frozenset[str]] = {
             "109697d4cf72d2390c16b802abcc5c157777910f0594264497e162d4c66f4ba3",
             "1928614b861d05739d8e20efbec54de40fc85d0f8b40c5fcff8ab4327ee14fa0",
             "3a320cb1ce99d2a465d7beb73387db627c2f9d4a7d488cfedc7c9f9a6cbd1b70",
+            "ea414aa913f859c36ce131650fb5e6e3fc2c02af503955050a4dd5f33129be0f",
         }
     ),
     "optimize": frozenset(

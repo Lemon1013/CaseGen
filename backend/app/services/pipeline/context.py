@@ -1064,12 +1064,12 @@ def _build_point_generate_messages(
 
     granularity_rules = {
         "compact": "生成粒度为【精简/compact】：本测试点仅需生成 1 条核心测试场景（聚焦核心主流程或最关键阻断）。",
-        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（通常 2~3 条；不要为凑数跨出本测试点范围或重复其他测试点）。",
+        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（若本测试点独立分支较多可适当放宽；不要为凑数重复生成同质微变体，也不要跨出本测试点范围或重复其他测试点）。",
         "detailed": "生成粒度为【详细/detailed】：按本测试点实际独立规则分支生成 2~5 条测试场景（充分覆盖正向、边界、异常与状态冲突，但不越界重复其他测试点）。",
     }
     granularity_instruction = granularity_rules.get(
         granularity,
-        "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（不要为凑数跨出本测试点范围）。",
+        "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（不要为凑数重复生成同质微变体，也不要跨出本测试点范围）。",
     )
 
     pt_num_part = re.sub(r"^TP-?", "", point.stable_key, flags=re.IGNORECASE) or f"{point_index:03d}"
