@@ -49,6 +49,7 @@ from app.services.pipeline.review import (
     run_regenerate,
     run_review,
 )
+from app.services.pipeline.revise import run_revise_from_review
 from app.services.pipeline.test_points import run_generate_test_points
 
 __all__ = [
@@ -94,5 +95,6 @@ __all__ = [
     "run_regenerate",
     "run_retrieval_stage",
     "run_review",
+    "run_revise_from_review",
     "set_retrieval_strategy",
 ]

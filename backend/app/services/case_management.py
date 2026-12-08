@@ -69,7 +69,7 @@ def normalize_case_key(value: str) -> str:
 # both ``TC-`` and ``TS-`` prefixes as well as both ``## TC-001 - title`` and
 # ``## TC-001 title`` so finalization does not collapse a multi-scenario draft.
 CASE_HEADING_RE = re.compile(
-    r"^##[ \t]+((?:TC|TS)-[A-Za-z0-9][A-Za-z0-9_.-]*)(?:(?:[ \t]*(?:[-:：|])[ \t]*|[ \t]+)(.*?))?[ \t]*$",
+    r"^##[ \t]+((?:TC|TS)-[A-Za-z0-9][A-Za-z0-9_.-]*)(?:(?:[ \t]*(?:[-:：|])[ \t]*|[ \t]+)(.*?))?[ \t]*\r?$",
     re.MULTILINE,
 )
 
@@ -79,19 +79,19 @@ def _section_metadata(section: str, title: str) -> dict[str, Any]:
         r"(?im)^\s*(?:[-*]\s*)?(?:优先级|priority)\s*[:：|]\s*(P[0-9]+)\b",
         section,
     )
-    priority_present = priority_match is not None
     priority = priority_match.group(1).upper() if priority_match else "P1"
+    priority_present = priority_match is not None and priority in {"P0", "P1", "P2"}
     if priority not in {"P0", "P1", "P2"}:
         priority = "P1"
-    point_block = re.search(
+    point_blocks = re.findall(
         r"(?im)^\s*(?:[-*]\s*)?(?:关联测试点|测试点|test points?)\s*[:：|]\s*(.+)$",
         section,
     )
-    source = point_block.group(1) if point_block else section
+    source = "\n".join(point_blocks) if point_blocks else section
     point_keys = list(dict.fromkeys(re.findall(r"\bTP-[A-Za-z0-9][A-Za-z0-9_.-]*\b", source, re.IGNORECASE)))
     return {
         "priority": priority,
-        "priority_present": priority_present and priority in {"P0", "P1", "P2"},
+        "priority_present": priority_present,
         "test_point_keys": [item.upper() for item in point_keys],
     }
 
@@ -700,20 +700,16 @@ _EMPTY_PENDING_PLACEHOLDERS = {"无", "暂无", "无待确认项", "none", "n/a"
 
 def _extract_case_citation_ids(raw_md: str) -> list[str]:
     """Extract normalized citation labels (e.g. E1, S2, 1, REQ) from metadata line."""
-    match = re.search(
+    lines = re.findall(
         r"(?im)^\s*(?:[-*]\s*)?(?:规则引用|引用证据|关联引用)\s*[:：|]\s*(.+)$",
         raw_md,
     )
-    if not match:
-        return []
-    line = match.group(1).strip()
-    if not line or line.casefold() in _EMPTY_CITATION_PLACEHOLDERS:
-        return []
+    citation_text = "\n".join(line for line in lines if line.strip().casefold() not in _EMPTY_CITATION_PLACEHOLDERS)
     found: list[str] = []
     seen: set[str] = set()
     for token_match in re.finditer(
         r"\[(\d+)\]|(?<![A-Za-z0-9_])\[?(E\d+|S\d+|W\d+|REQ)\]?(?![A-Za-z0-9_])",
-        line,
+        citation_text,
         re.IGNORECASE,
     ):
         token = (token_match.group(1) or token_match.group(2) or "").strip().upper()

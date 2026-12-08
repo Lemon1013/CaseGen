@@ -4,7 +4,11 @@ import type { ReviewResult } from '../api/tasks'
 
 const props = defineProps<{
   review: ReviewResult | null
+  canRevise?: boolean
+  acting?: boolean
 }>()
+
+const emit = defineEmits<{ (e: 'revise'): void }>()
 
 const score = computed(() => props.review?.score ?? props.review?.payload?.score ?? null)
 const verdict = computed(() => props.review?.verdict || props.review?.payload?.verdict || '-')
@@ -49,6 +53,10 @@ const highScore = computed(() => score.value != null && score.value >= 80)
           <li v-for="(item, i) in missing" :key="`m-${i}`">{{ item }}</li>
         </ul>
       </div>
+
+      <el-button v-if="canRevise" class="revise-action" plain type="primary" :loading="acting" @click="emit('revise')">
+        按评审修订
+      </el-button>
 
       <div v-if="hints.length" class="section">
         <div class="section-title">Prompt 改进建议</div>
@@ -127,6 +135,10 @@ const highScore = computed(() => score.value != null && score.value >= 80)
   font-size: 16px;
   font-weight: 600;
   margin-top: 4px;
+}
+
+.revise-action {
+  margin-top: 12px;
 }
 
 .section {

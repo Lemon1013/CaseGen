@@ -43,6 +43,7 @@ _STAGE_HOOK_ATTRS: dict[str, str] = {
     "test_points": "_TEST_POINTS_CHAT_FN",
     "review": "_REVIEW_CHAT_FN",
     "optimize": "_OPTIMIZE_CHAT_FN",
+    "revise": "_REVISE_CHAT_FN",
 }
 
 

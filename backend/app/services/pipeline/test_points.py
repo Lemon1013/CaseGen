@@ -7,8 +7,10 @@ from typing import Any, Optional
 
 from sqlmodel import Session, col, select
 
+from app import config
 from app.models.entities import (
     GenerationTask,
+    ModelConfig,
     Requirement,
     TaskRetrievalCheckpoint,
 )
@@ -27,12 +29,157 @@ from app.services.task_events import append_event
 from app.services.task_state import InvalidTransition
 from app.services.task_stream import task_stream
 from app.services.test_points import (
+    PRIORITIES,
+    _citation_ids,
     citation_label_map_from_context,
     create_checkpoint as create_test_point_checkpoint,
     extract_json_payload,
     normalize_model_points,
     task_dimensions,
 )
+
+
+def _apply_test_point_self_check_patch(
+    points: list[dict[str, Any]],
+    payload: Any,
+    *,
+    dimensions: list[str],
+    citation_label_map: dict[str, int],
+    max_added: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(field, []), list)
+        for field in ("rule_inventory", "drop_keys", "refine", "add")
+    ):
+        raise ValueError("自检输出必须是包含数组字段的 JSON 对象")
+
+    keys = {point["stable_key"] for point in points}
+    drop = {str(key).strip().upper() for key in payload.get("drop_keys", [])} & keys
+    blocked = len(drop) * 2 > len(points) or not keys - drop
+    if blocked:
+        drop.clear()
+
+    merged_by_key = {
+        point["stable_key"]: point.copy() for point in points if point["stable_key"] not in drop
+    }
+    refined: set[str] = set()
+
+    def clean(raw: dict[str, Any], field: str, limit: int) -> str:
+        value = raw.get(field)
+        return value.strip()[:limit].rstrip() if isinstance(value, str) else ""
+
+    def update(point: dict[str, Any], raw: dict[str, Any]) -> None:
+        for field, limit in (("title", 240), ("verification_goal", 1000)):
+            value = clean(raw, field, limit)
+            if value:
+                point[field] = value
+        dimension = clean(raw, "dimension", 50).lower()
+        if dimension in dimensions:
+            point["dimension"] = dimension
+        priority = clean(raw, "priority", 50).upper()
+        if priority in PRIORITIES:
+            point["priority"] = priority
+        citations, _ = _citation_ids(raw.get("citation_ids"), labels=citation_label_map)
+        if citations:
+            point["citation_ids"] = citations
+
+    for raw in payload.get("refine", []):
+        if not isinstance(raw, dict):
+            continue
+        key = clean(raw, "stable_key", 83).upper()
+        point = merged_by_key.get(key)
+        if point is not None:
+            before = point.copy()
+            update(point, raw)
+            if point != before:
+                refined.add(key)
+
+    merged = list(merged_by_key.values())
+    titles = {" ".join(point["title"].casefold().split()) for point in merged}
+    added = 0
+    for raw in payload.get("add", []):
+        if added >= max_added:
+            break
+        if not isinstance(raw, dict):
+            continue
+        title = clean(raw, "title", 240)
+        normalized = " ".join(title.casefold().split())
+        if not title or normalized in titles or not clean(raw, "verification_goal", 1000):
+            continue
+        point = {
+            "dimension": dimensions[0], "priority": "P1", "citation_ids": [],
+            "is_selected": True, "is_excluded": False,
+        }
+        update(point, raw)
+        merged.append(point)
+        titles.add(normalized)
+        added += 1
+
+    for index, point in enumerate(merged):
+        point.update(stable_key=f"TP-{index + 1:03d}", sort_order=index)
+    return merged, {
+        "drop_blocked": blocked, "dropped": len(drop), "refined": len(refined), "added": added,
+        "rule_inventory": [item[:200] for item in payload.get("rule_inventory", [])[:12] if isinstance(item, str)],
+    }
+
+
+def _self_check_points(
+    task: GenerationTask,
+    model: ModelConfig,
+    requirement: Requirement,
+    granularity: str,
+    context: dict[str, Any],
+    citation_directory: list[str],
+    citation_label_map: dict[str, int],
+    points: list[dict[str, Any]],
+    supplemental_text: str,
+    chat_fn: ChatFn | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    max_added = config.TEST_POINT_SELF_CHECK_MAX_ADDED
+    dimensions = task_dimensions(task)
+    visible_labels = {
+        citation["task_citation_id"]: citation["label"]
+        for citation in context["citations"]
+        if citation.get("task_citation_id") is not None and citation.get("label")
+    }
+    first_pass = [
+        {
+            **{field: point[field] for field in ("stable_key", "title", "verification_goal", "dimension", "priority")},
+            "citation_ids": [visible_labels[cid] for cid in point["citation_ids"] if cid in visible_labels],
+        }
+        for point in points
+    ]
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是测试点规划审计员。快速核对需求 [REQ] 核心范围内的已确认证据与初版测试点，重点排查漏掉的关键具名生命周期、类型/状态矩阵，以及越界测试点。"
+                "【严格范围守卫】：严禁通过 add 新增外部证据中顺带出现的相邻模块、其他交易方式（如竞价撤单中的盘后固定价格/大宗交易）或纯外围前置校验（如纯除权息计算、涨跌幅/有效申报价格范围）；若初版已误拆出此类越界测试点，放入 drop_keys 删除。"
+                "【精简增量原则】：禁止为润色措辞重写已有测试点；refine 仅限修改确实漏掉具体类型/阶段名称或存在明显错误的极少数测试点（无明显缺陷时输出 []）；add 仅补高价值核心漏项，宁缺毋滥，没有明显遗漏时输出 []。"
+                "只输出极简 JSON 对象，仅包含三个数组：drop_keys（已有 stable_key）、refine（带 stable_key 的局部修改）、add（新增测试点），不要输出其他解释或清单字段。"
+                "refine/add 字段为 title、verification_goal、dimension、priority、citation_ids。"
+                f"dimension 仅限 {', '.join(dimensions)}，priority 仅限 P0/P1/P2，"
+                f"citation_ids 仅使用 model_citation_label，最多新增 {max_added} 条。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"# 需求 [REQ]\n标题：{requirement.title}\n描述：{requirement.description}\n"
+                f"生成粒度：{granularity}\n测试维度：{', '.join(dimensions)}\n\n"
+                f"# 已确认证据\n{context['text']}\n\n# 可用引用 ID\n"
+                + "\n".join(citation_directory)
+                + "\n\n# 初版测试点列表\n"
+                + json.dumps(first_pass, ensure_ascii=False)
+            ),
+        },
+    ]
+    _append_supplemental_context(messages, supplemental_text)
+    raw = invoke_chat(chat_fn, model=model, messages=messages, stage="test_points", stream=False)
+    return _apply_test_point_self_check_patch(
+        points, extract_json_payload(str(raw)), dimensions=dimensions,
+        citation_label_map=citation_label_map, max_added=max_added,
+    )
 
 
 def _test_points_prompt_is_self_contained(content: str) -> bool:
@@ -248,6 +395,26 @@ def run_generate_test_points(
                 "测试点 JSON 修复失败，已创建可编辑的确定性 fallback 测试点",
                 detail={"errors": parse_errors[-2:]},
             )
+        elif (
+            config.ENABLE_TEST_POINT_SELF_CHECK
+            and granularity in {"standard", "detailed"}
+            and context.get("citations")
+        ):
+            try:
+                points, detail = _self_check_points(
+                    task, model, requirement, granularity, context, citation_directory,
+                    citation_label_map, points, supplemental_text, chat_fn,
+                )
+            except Exception as exc:
+                append_event(
+                    session, task.id, "test_points", "测试点自检跳过，保留初版测试点",
+                    detail={"self_check_status": "skipped_error", "error": str(exc)[:500]},
+                )
+            else:
+                append_event(
+                    session, task.id, "test_points", "测试点自检完成",
+                    detail={"self_check_status": "applied", **detail},
+                )
 
         checkpoint = create_test_point_checkpoint(session, task, retrieval, points)
         if unknown_citations:

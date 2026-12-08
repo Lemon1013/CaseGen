@@ -50,6 +50,13 @@ class TaskCreate(BaseModel):
         return value
 
 
+class ReviseFromReviewBody(BaseModel):
+    review_id: Optional[int] = None
+    selected_issue_indices: Optional[list[int]] = None
+    selected_missing_indices: Optional[list[int]] = None
+    extra_instruction: str = ""
+
+
 class ReviewResultOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

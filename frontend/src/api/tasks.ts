@@ -306,6 +306,7 @@ export const IN_PROGRESS_STATUSES = new Set([
   'generating',
   'reviewing',
   'optimizing',
+  'revising',
   'regenerating',
   'generating_test_points',
 ])
@@ -366,6 +367,20 @@ export function reviewTask(id: number) {
 
 export function optimizePromptTask(id: number) {
   return api<TaskItem>(`/api/tasks/${id}/optimize-prompt`, { method: 'POST' })
+}
+
+export interface ReviseFromReviewRequest {
+  review_id?: number
+  selected_issue_indices?: number[]
+  selected_missing_indices?: number[]
+  extra_instruction?: string
+}
+
+export function reviseFromReviewTask(id: number, body: ReviseFromReviewRequest, projectId?: number | null) {
+  return api<TaskItem>(`/api/tasks/${id}/revise-from-review${_projectQuery(projectId)}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
 }
 
 export function regenerateTask(id: number) {

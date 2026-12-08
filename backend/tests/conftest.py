@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sys
@@ -73,3 +74,75 @@ def tmp_app_data(tmp_path, monkeypatch):
     reset_engine()
     yield data_dir
     reset_engine()
+
+
+@pytest.fixture
+def multipass_task(tmp_app_data, monkeypatch):
+    """Seed an isolated task and selected evidence for the supplementary passes."""
+    from sqlmodel import Session, select
+
+    from app.db import get_engine, init_db
+    from app.models.entities import (
+        GenerationTask, ModelConfig, Project, Requirement, TaskCitation, TaskRetrievalCheckpoint,
+    )
+    from app.services.prompts_seed import seed_default_prompts
+    from app.services.test_points import create_checkpoint
+
+    def reject_real_chat(**_kwargs):
+        pytest.fail("Supplementary pass attempted to call a real model")
+
+    monkeypatch.setattr("app.services.pipeline.common.chat_completion", reject_real_chat)
+    init_db()
+    with Session(get_engine()) as session:
+        seed_default_prompts(session)
+
+    def seed(
+        session: Session,
+        *,
+        status: str,
+        granularity: str = "standard",
+        with_evidence: bool = True,
+        confirmed_points: bool = False,
+    ):
+        project = session.exec(select(Project)).first()
+        requirement = Requirement(title="订单撤回", description="核对订单状态下的撤回行为", project_id=project.id)
+        model = ModelConfig(name="multipass", base_url="https://mock.invalid", api_key="test", model_name="mock")
+        session.add_all([requirement, model])
+        session.flush()
+        task = GenerationTask(
+            requirement_id=requirement.id, model_id=model.id, project_id=project.id,
+            status=status, generation_granularity=granularity,
+        )
+        session.add(task)
+        session.flush()
+        hidden = TaskCitation(task_id=task.id, citation_type="external", title="不相干", path="excluded.md")
+        allowed = TaskCitation(
+            task_id=task.id, citation_type="external", title="撤回细则", path="rules.md",
+            content_excerpt="只有活动订单可以撤回。",
+        )
+        session.add_all([hidden, allowed])
+        session.flush()
+        hits = [{
+            "task_citation_id": allowed.id, "title": allowed.title, "path": allowed.path,
+            "chunk_id": "allowed-evidence", "content": allowed.content_excerpt,
+        }] if with_evidence else []
+        selected = [allowed.id] if with_evidence else []
+        retrieval = TaskRetrievalCheckpoint(
+            task_id=task.id, status="confirmed",
+            selected_citation_ids_json=json.dumps(selected),
+            supplemental_text="人工确认约束",
+            retrieval_json=json.dumps({"context": {"citations": hits, "external_hits": hits}}),
+        )
+        session.add(retrieval)
+        session.flush()
+        if confirmed_points:
+            checkpoint = create_checkpoint(session, task, retrieval, [{
+                "stable_key": "TP-001", "title": "撤回活动订单", "verification_goal": "检查撤回状态",
+                "dimension": "positive", "priority": "P0", "sort_order": 0, "citation_ids": selected,
+            }])
+            checkpoint.status = "confirmed"
+            session.add(checkpoint)
+        session.commit()
+        return task, requirement, allowed.id
+
+    return seed
