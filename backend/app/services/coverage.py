@@ -16,7 +16,7 @@ from app.services.test_points import latest_checkpoint
 from app.services.task_citations import effective_task_citations
 
 
-_DRAFT_COVERAGE_STATUSES = {"generated", "reviewing", "reviewed", "optimizing"}
+_DRAFT_COVERAGE_STATUSES = {"generated", "reviewing", "reviewed", "optimizing", "revising"}
 
 
 def _draft_cases_by_point(

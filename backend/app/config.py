@@ -9,6 +9,14 @@ DB_PATH = META_DIR / "app.db"
 LLM_DEFAULT_TIMEOUT_SEC = int(os.getenv("LLM_DEFAULT_TIMEOUT_SEC", "180"))
 RETRIEVE_TOP_K = int(os.getenv("RETRIEVE_TOP_K", "6"))
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "18000"))
+ENABLE_GENERATION_GAP_FILL = os.getenv("ENABLE_GENERATION_GAP_FILL", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+GENERATION_GAP_FILL_MAX_CASES = max(1, min(8, int(os.getenv("GENERATION_GAP_FILL_MAX_CASES", "2"))))
+ENABLE_TEST_POINT_SELF_CHECK = os.getenv("ENABLE_TEST_POINT_SELF_CHECK", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+TEST_POINT_SELF_CHECK_MAX_ADDED = max(1, min(8, int(os.getenv("TEST_POINT_SELF_CHECK_MAX_ADDED", "2"))))
 FINAL_SCORE_THRESHOLD = int(os.getenv("FINAL_SCORE_THRESHOLD", "80"))
 TASK_MAX_CONCURRENT = max(1, int(os.getenv("TASK_MAX_CONCURRENT", "4")))
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024

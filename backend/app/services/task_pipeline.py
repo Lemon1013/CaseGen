@@ -1,7 +1,7 @@
 """Thin compatibility facade over the modular ``app.services.pipeline`` package.
 
 All core stage implementations live under ``app.services.pipeline.*``.  This
-module retains the five injectable test hooks and ``search_project_knowledge``
+module retains the injectable test hooks and ``search_project_knowledge``
 attribute so existing callers and test monkeypatches continue working without
 breaking imports.
 """
@@ -54,6 +54,7 @@ from app.services.pipeline import (
     run_regenerate,
     run_retrieval_stage,
     run_review,
+    run_revise_from_review,
     set_retrieval_strategy,
 )
 
@@ -64,6 +65,7 @@ _GENERATE_CHAT_FN: Optional[Callable[..., str]] = None
 _TEST_POINTS_CHAT_FN: Optional[Callable[..., str]] = None
 _REVIEW_CHAT_FN: Optional[Callable[..., str]] = None
 _OPTIMIZE_CHAT_FN: Optional[Callable[..., str]] = None
+_REVISE_CHAT_FN: Optional[Callable[..., str]] = None
 
 __all__ = [
     "ChatFn",
@@ -76,6 +78,7 @@ __all__ = [
     "_OPTIMIZE_CHAT_FN",
     "_PIPELINE_CHAT_FN",
     "_REVIEW_CHAT_FN",
+    "_REVISE_CHAT_FN",
     "_TEST_POINTS_CHAT_FN",
     "_append_supplemental_context",
     "_build_optimize_messages",
@@ -113,6 +116,7 @@ __all__ = [
     "run_regenerate",
     "run_retrieval_stage",
     "run_review",
+    "run_revise_from_review",
     "search_project_knowledge",
     "set_retrieval_strategy",
 ]

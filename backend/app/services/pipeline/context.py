@@ -18,7 +18,7 @@ from app.models.entities import (
     TaskCitation,
     TestPoint,
 )
-from app.services.case_management import CASE_HEADING_RE, split_case_draft
+from app.services.case_management import CASE_HEADING_RE, parse_case_detail, split_case_draft
 from app.services.task_citations import effective_task_citations, task_citation_label_map
 from app.services.pipeline.common import _focus_tags, _reference_cases_for_task
 from app.services.test_points import (
@@ -863,6 +863,12 @@ def _citations_for_point(
     rows = [row for row in effective_task_citations(session, task_id) if row.id in c_ids]
     if not rows:
         return ""
+    return _render_task_citations(rows, label_map, max_chars)
+
+
+def _render_task_citations(
+    rows: list[TaskCitation], label_map: dict[int, str], max_chars: int | None
+) -> str:
     parts: list[str] = []
     per_item_limit: int | None = None
     if max_chars is not None and max_chars > 0:
@@ -889,6 +895,153 @@ def _citations_for_point(
         parts.append(block)
         used += len(block) + (2 if len(parts) > 1 else 0)
     return "\n\n".join(parts)
+
+
+def _all_task_citations_text(
+    session: Session, task_id: int, max_chars: int | None = None
+) -> tuple[str, set[str]]:
+    rows = effective_task_citations(session, task_id)
+    labels = _task_citation_label_map(session, task_id) if rows else {}
+    budget = config.MAX_CONTEXT_CHARS if max_chars is None else max_chars
+    evidence = _render_task_citations(rows, labels, budget)
+    return evidence, {labels[int(row.id)].strip("[]") for row in rows}
+
+
+def _revision_context(
+    requirement: Requirement, granularity: str, points: list[TestPoint], evidence: str
+) -> str:
+    directory = "\n".join(
+        f"{point.stable_key} | {point.title} | {point.verification_goal} | "
+        f"{point.dimension} | {point.priority}"
+        for point in points
+    )
+    return (
+        f"# 需求背景 [REQ]\n标题：{requirement.title}\n描述：{requirement.description}\n"
+        f"生成粒度：{granularity}\n关注标签：{'、'.join(_focus_tags(requirement))}\n\n"
+        "# 已确认测试点清单（选择最贴近的测试点）\n"
+        f"{directory or '（无）'}\n\n# 全量已确认业务规则与引用证据\n{evidence or '（无）'}"
+    )
+
+
+def _build_gap_fill_messages(
+    system_prompt: str,
+    requirement: Requirement,
+    granularity: str,
+    points: list[TestPoint],
+    evidence: str,
+    summaries: list[str],
+    supplemental_text: str,
+    *,
+    max_cases: int,
+    revision_notes: str = "",
+) -> list[dict[str, str]]:
+    prefix = "TC-REV" if revision_notes else "TC-GAP"
+    scope = (
+        "仅针对下列评审意见与补充说明新增缺失场景。"
+        if revision_notes else
+        "执行全局覆盖审计与精准补漏。只补全量已确认证据有明文支撑的高价值遗漏。"
+    )
+    link = (
+        "关联测试点必须取自已确认清单，严禁编造 TP 编号。"
+        if points else "历史草稿没有测试点清单时可省略关联测试点。"
+    )
+    system = (
+        f"{system_prompt.rstrip()}\n\n# 缺口补全\n{scope}"
+        "【严格范围守卫】：所有补漏场景必须直接服务于 [REQ] 明确要求的核心对象与主规则，"
+        "严禁补充外部证据中顺带出现的相邻模块、其他交易方式（如竞价需求中的盘后固定价格交易/大宗交易）"
+        "或纯外围前置校验（如纯除权息参考价计算、无涨跌幅限制有效申报价格范围等）。"
+        "只补摘要完全未覆盖的核心规则分支或遗漏的关键具名对象、类型、精度、回退路径。"
+        f"宁缺毋滥：若无确属 [REQ] 核心范围的明显漏项，直接只输出 NO_GAP，绝不凑满上限。"
+        f"最多输出 {max_cases} 条精炼完整的场景，使用 ## {prefix}-01 等编号，优先级限 P0/P1/P2。{link}"
+        "规则引用只允许 [REQ] 及全量已确认证据中的任务级编号。"
+    )
+    summary = "\n".join(_format_prior_scenario_summaries(summaries, max_chars=4000))
+    user = (
+        f"{_revision_context(requirement, granularity, points, evidence)}\n\n"
+        f"# 已生成全部场景摘要（仅补遗漏）\n{summary}"
+    )
+    if revision_notes:
+        user += f"\n\n# 选中的修订意见\n{revision_notes}"
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    _append_supplemental_context(messages, supplemental_text)
+    return messages
+
+
+def _strip_case_output(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2][:-3].strip()
+    return text
+
+
+def _case_output_sections(text: str) -> list[dict[str, Any]]:
+    heading = CASE_HEADING_RE.search(text)
+    return split_case_draft(text[heading.start():]) if heading else []
+
+
+def _case_rejection_reason(
+    section: dict[str, Any], point_keys: set[str] | None, citation_labels: set[str]
+) -> str | None:
+    if not section["priority_present"]:
+        return "invalid_priority"
+    keys = set(section["test_point_keys"])
+    if point_keys is not None and (not keys or not keys <= point_keys):
+        return "invalid_test_points"
+    citations = set(parse_case_detail(section)["citation_ids"])
+    if not citations <= citation_labels | {"REQ"}:
+        return "invalid_citations"
+    return None
+
+
+def _filter_and_normalize_gap_fill_chunk(
+    raw_text: str,
+    *,
+    point_keys: set[str] | None,
+    citation_labels: set[str],
+    seen_case_keys: set[str],
+    max_cases: int,
+    prefix: str = "TC-GAP",
+) -> tuple[str, dict[str, Any]]:
+    text = _strip_case_output(raw_text)
+    detail: dict[str, Any] = {
+        "gap_fill_enabled": True,
+        "gap_fill_status": "no_gap",
+        "gap_fill_added": 0,
+        "gap_fill_case_keys": [],
+        "gap_fill_dropped": {},
+    }
+    if not text or (text.splitlines()[0].strip() == "NO_GAP" and not CASE_HEADING_RE.search(text)):
+        return "", detail
+    sections = _case_output_sections(text)
+    kept: list[str] = []
+    keys: list[str] = []
+    dropped: dict[str, int] = {} if sections else {"missing_heading": 1}
+    used = {key.casefold() for key in seen_case_keys}
+    number = 1
+    for section in sections:
+        reason = _case_rejection_reason(section, point_keys, citation_labels)
+        if reason is None and len(kept) >= max_cases:
+            reason = "limit"
+        if reason:
+            dropped[reason] = dropped.get(reason, 0) + 1
+            continue
+        while f"{prefix}-{number:02d}".casefold() in used:
+            number += 1
+        key = f"{prefix}-{number:02d}"
+        markdown = section["content_md"]
+        heading = CASE_HEADING_RE.match(markdown)
+        start, end = heading.span(1)
+        kept.append(markdown[:start] + key + markdown[end:])
+        keys.append(key)
+        used.add(key.casefold())
+    seen_case_keys.update(keys)
+    detail.update(
+        gap_fill_status="added" if kept else "all_dropped",
+        gap_fill_added=len(kept),
+        gap_fill_case_keys=keys,
+        gap_fill_dropped=dropped,
+    )
+    return "\n\n".join(kept), detail
 
 
 def _test_points_text(session: Session, task_id: int) -> str:
@@ -962,7 +1115,9 @@ _PRIOR_SCENARIO_GOAL_MAX_CHARS = 60
 _GOAL_LINE_RE = re.compile(r"^\s*[-*]\s*验证目标[：:]\s*(.+?)\s*$", re.MULTILINE)
 
 
-def _summarize_generated_chunk(chunk_md: str, point: TestPoint) -> list[str]:
+def _summarize_generated_chunk(
+    chunk_md: str, point: TestPoint | None = None, *, include_links: bool = False
+) -> list[str]:
     """Extract compact one-line summaries from a generated test-point chunk."""
     text = (chunk_md or "").strip()
     if not text:
@@ -979,6 +1134,10 @@ def _summarize_generated_chunk(chunk_md: str, point: TestPoint) -> list[str]:
         if len(goal) > _PRIOR_SCENARIO_GOAL_MAX_CHARS:
             goal = goal[: _PRIOR_SCENARIO_GOAL_MAX_CHARS - 1].rstrip() + "…"
         label = f"{case_key} {title}".strip()
+        if include_links:
+            links = item["test_point_keys"] or ([point.stable_key] if point else [])
+            if links:
+                label = f"{case_key} [{', '.join(links)}] {title}"
         if goal:
             summaries.append(f"- {label}：{goal}")
         else:
@@ -1064,12 +1223,12 @@ def _build_point_generate_messages(
 
     granularity_rules = {
         "compact": "生成粒度为【精简/compact】：本测试点仅需生成 1 条核心测试场景（聚焦核心主流程或最关键阻断）。",
-        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（通常 2~3 条；不要为凑数跨出本测试点范围或重复其他测试点）。",
+        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（若本测试点独立分支较多可适当放宽；不要为凑数重复生成同质微变体，也不要跨出本测试点范围或重复其他测试点）。",
         "detailed": "生成粒度为【详细/detailed】：按本测试点实际独立规则分支生成 2~5 条测试场景（充分覆盖正向、边界、异常与状态冲突，但不越界重复其他测试点）。",
     }
     granularity_instruction = granularity_rules.get(
         granularity,
-        "生成粒度为【标准/standard】：按本测试点实际独立规则分支生成 1~3 条测试场景（不要为凑数跨出本测试点范围）。",
+        "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（不要为凑数重复生成同质微变体，也不要跨出本测试点范围）。",
     )
 
     pt_num_part = re.sub(r"^TP-?", "", point.stable_key, flags=re.IGNORECASE) or f"{point_index:03d}"
@@ -1214,4 +1373,4 @@ def _link_draft_to_test_points(
                         test_point_id=int(pt_id),
                     )
                 )
-    session.commit()
+    session.flush()

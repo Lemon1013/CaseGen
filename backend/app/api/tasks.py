@@ -42,6 +42,7 @@ from app.schemas.tasks import (
     FinalizeTaskBody,
     PromptRevisionOut,
     ReviewResultOut,
+    ReviseFromReviewBody,
     TaskCitationOut,
     TaskCreate,
     TaskEventOut,
@@ -73,6 +74,7 @@ from app.services.task_jobs import (
     job_optimize_prompt,
     job_regenerate,
     job_review,
+    job_revise_from_review,
 )
 from app.services.task_locks import task_locks
 from app.services.task_pipeline import (
@@ -82,9 +84,11 @@ from app.services.task_pipeline import (
     run_optimize_prompt,
     run_regenerate,
     run_review,
+    run_revise_from_review,
     _resolve_model,
     _fail_task,
 )
+from app.services.pipeline.revise import resolve_review_selection
 from app.services.coverage import build_coverage
 from app.services.task_citations import effective_citation_counts, effective_task_citations
 from app.services.case_management import (
@@ -120,6 +124,7 @@ _GENERATE_CHAT_FN = None
 _TEST_POINTS_CHAT_FN = None
 _REVIEW_CHAT_FN = None
 _OPTIMIZE_CHAT_FN = None
+_REVISE_CHAT_FN = None
 _REQUIREMENT_OPTIMIZE_CHAT_FN = None
 
 # Statuses that mean a long-running job is already in flight
@@ -130,6 +135,7 @@ _BUSY = frozenset(
         "generating",
         "reviewing",
         "optimizing",
+        "revising",
         "regenerating",
     }
 )
@@ -176,6 +182,8 @@ def _start_live_generate_stream(task: GenerationTask, message: str) -> None:
 
 def _chat_for(stage: str = "generate"):
     """Resolve chat hook for a pipeline stage."""
+    if stage == "revise" and _REVISE_CHAT_FN is not None:
+        return _REVISE_CHAT_FN
     if stage == "review" and _REVIEW_CHAT_FN is not None:
         return _REVIEW_CHAT_FN
     if stage == "optimize" and _OPTIMIZE_CHAT_FN is not None:
@@ -1785,6 +1793,43 @@ def _optimize_prompt_task_locked(
     return to_task_out(session, task, user=user)
 
 
+@router.post("/{task_id}/revise-from-review", response_model=TaskOut)
+def revise_from_review_task(
+    task_id: int,
+    body: ReviseFromReviewBody,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    session: Session = Depends(get_session),
+    wait: bool = Query(False),
+) -> TaskOut:
+    with task_locks.hold(task_id):
+        session.expire_all()
+        task = session.get(GenerationTask, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        _ensure_task_prompt_accessible(session, task, request)
+        user = _request_user(request)
+        if task.status in _BUSY:
+            return to_task_out(session, task, user=user)
+        if task.status not in {"reviewed", "failed"} or task.finalized_draft_id is not None:
+            raise HTTPException(status_code=400, detail="当前任务状态无法按评审修订")
+
+        selection = body.model_dump()
+        try:
+            review, _, _, _ = resolve_review_selection(session, task_id, **selection)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        selection["review_id"] = review.id
+        if _force_sync("revise", wait):
+            task = run_revise_from_review(session, task_id, chat_fn=_chat_for("revise"), **selection)
+        else:
+            task = _begin_status(session, task, "revising", "revise", "后台开始定向修订草稿")
+            background_tasks.add_task(
+                job_revise_from_review, task_id, expected_updated_at=task.updated_at, **selection
+            )
+        return to_task_out(session, task, user=user)
+
+
 @router.post("/{task_id}/apply-prompt", response_model=TaskOut)
 def apply_prompt_task(
     task_id: int,
@@ -1809,6 +1854,8 @@ def _apply_prompt_task_locked(
         raise HTTPException(status_code=404, detail="Task not found")
     _ensure_task_prompt_accessible(session, task, request)
     user = _request_user(request)
+    if task.status == "revising":
+        raise HTTPException(status_code=409, detail="定向修订期间无法应用新版 Prompt")
     revision_row = session.get(PromptRevision, body.revision_id)
     if (
         revision_row is not None

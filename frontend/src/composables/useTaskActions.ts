@@ -11,6 +11,7 @@ import {
   optimizePromptTask,
   regenerateTask,
   reviewTask,
+  reviseFromReviewTask,
   shouldPollTaskStatus,
   stopTask,
   updateTaskModel,
@@ -18,6 +19,8 @@ import {
   type FinalizeConflict,
   type PromptRevision,
   type RetrievalCheckpoint,
+  type ReviewResult,
+  type ReviseFromReviewRequest,
   type TaskEvent,
   type TaskItem,
   type TestPointCheckpoint,
@@ -34,6 +37,7 @@ export interface UseTaskActionsOptions {
   events: Ref<TaskEvent[]>
   revisions: Ref<PromptRevision[]>
   pendingRevisions: ComputedRef<PromptRevision[]>
+  latestReview: ComputedRef<ReviewResult | null>
   checkpoint: Ref<RetrievalCheckpoint | null>
   testPointCheckpoint: Ref<TestPointCheckpoint | null>
   activeDraftTab: Ref<string>
@@ -49,6 +53,8 @@ export function useTaskActions(options: UseTaskActionsOptions) {
   const confirmingTestPoints = ref(false)
   const applyDialogVisible = ref(false)
   const selectedRevision = ref<PromptRevision | null>(null)
+  const reviseDialogVisible = ref(false)
+  const selectedReview = ref<ReviewResult | null>(null)
   const retryModelDialogVisible = ref(false)
   const finalizeConflictDialogVisible = ref(false)
   const finalizeConflicts = ref<FinalizeConflict[]>([])
@@ -58,6 +64,8 @@ export function useTaskActions(options: UseTaskActionsOptions) {
   function resetDialogState() {
     applyDialogVisible.value = false
     selectedRevision.value = null
+    reviseDialogVisible.value = false
+    selectedReview.value = null
     retryModelDialogVisible.value = false
     finalizeConflictDialogVisible.value = false
     finalizeConflicts.value = []
@@ -261,9 +269,34 @@ export function useTaskActions(options: UseTaskActionsOptions) {
     await runAction('终版', (id) => finalizeTask(id, draftId, true))
   }
 
+  function openReviseDialog() {
+    const currentTask = options.task.value
+    const review = options.latestReview.value
+    if (!currentTask || !['reviewed', 'failed'].includes(currentTask.status) || currentTask.finalized_draft_id) return
+    if (!review) {
+      ElMessage.warning('没有可供修订的评审结果')
+      return
+    }
+    selectedReview.value = review
+    reviseDialogVisible.value = true
+  }
+
+  async function confirmRevise(payload: ReviseFromReviewRequest) {
+    const review = selectedReview.value
+    if (!review || acting.value) return
+    await runAction('定向修订', async (id) => {
+      const updated = await reviseFromReviewTask(id, { ...payload, review_id: review.id }, options.projectId.value)
+      if (updated.id === options.taskId.value && updated.status !== 'failed') {
+        reviseDialogVisible.value = false
+      }
+      return updated
+    })
+  }
+
   async function onRetryFailed() {
     if (!options.task.value) return
-    const step = [...options.events.value].reverse().find((event) => event.step !== 'model_change')?.step || ''
+    const step = [...options.events.value].reverse().find((event) => !['model_change', 'error'].includes(event.step))?.step || ''
+    if (step === 'revise') return openReviseDialog()
     if (step.includes('review')) return runAction('评审', reviewTask)
     if (step.includes('optimize')) return runAction('优化 Prompt', optimizePromptTask)
     if (step.includes('regenerat')) return onRegenerate()
@@ -334,6 +367,10 @@ export function useTaskActions(options: UseTaskActionsOptions) {
     confirmingTestPoints,
     applyDialogVisible,
     selectedRevision,
+    reviseDialogVisible,
+    selectedReview,
+    openReviseDialog,
+    confirmRevise,
     retryModelDialogVisible,
     finalizeConflictDialogVisible,
     finalizeConflicts,

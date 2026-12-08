@@ -20,9 +20,12 @@ defineProps<{
   latestReview: ReviewResult | null
   revisions: PromptRevision[]
   canApplyRevision: boolean
+  canRevise: boolean
+  acting: boolean
 }>()
 
 const emit = defineEmits<{
+  (e: 'revise'): void
   (e: 'apply-revision', revision: PromptRevision): void
 }>()
 
@@ -76,7 +79,7 @@ function formatCoverage(value: number): string {
     </el-card>
 
     <el-card shadow="never" class="block">
-      <ReviewCard :review="latestReview" />
+      <ReviewCard :review="latestReview" :can-revise="canRevise" :acting="acting" @revise="emit('revise')" />
     </el-card>
 
     <el-card v-if="revisions.length" shadow="never" class="block">

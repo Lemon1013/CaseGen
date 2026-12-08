@@ -86,10 +86,16 @@ const showEmptyCitationBanner = computed(() =>
 )
 const pendingRevisions = computed(() => revisions.value.filter((r) => r.status === 'pending'))
 const latestReview = computed(() => task.value?.latest_review || reviews.value[0] || null)
+const canRevise = computed(() =>
+  task.value?.status === 'reviewed'
+  && !task.value.finalized_draft_id
+  && Boolean(latestReview.value?.payload?.issues?.length || latestReview.value?.payload?.missing_scenarios?.length),
+)
 const highlightFinal = computed(() => {
   if (!task.value || task.value.status === 'finalized') return false
   const review = latestReview.value
-  return Boolean(review && (review.payload?.ready_for_final || review.score >= 80))
+  return Boolean(review && String(review.draft_id) === activeDraftTab.value
+    && (review.payload?.ready_for_final || review.score >= 80))
 })
 
 const { draftScrollStyle, scheduleSyncDraftDepth } = useDraftDepthSync([
@@ -146,10 +152,16 @@ async function fetchTaskBundle(id: number) {
     ? await getTestPointCheckpoint(id, projectId.value).catch(() => null)
     : null
   const coverageFresh = await getTaskCoverage(id, projectId.value).catch(() => null)
-  return { t, d, e, rev, revs, c, retrievalFresh, testPointFresh, coverageFresh }
+  const freshDrafts = t.status === 'generated' && (t.latest_draft_version ?? 0) > (d[0]?.version ?? 0)
+    ? await listDrafts(id, projectId.value)
+    : d
+  return { t, d: freshDrafts, e, rev, revs, c, retrievalFresh, testPointFresh, coverageFresh }
 }
 
 function applyBundle(bundle: Awaited<ReturnType<typeof fetchTaskBundle>>, keepActiveIfPresent: boolean) {
+  const latestDraft = bundle.d[0]
+  const newRevision = latestDraft?.prompt_version_ref?.startsWith('revise:')
+    && latestDraft.id !== drafts.value[0]?.id
   task.value = bundle.t
   drafts.value = bundle.d
   events.value = bundle.e
@@ -160,7 +172,9 @@ function applyBundle(bundle: Awaited<ReturnType<typeof fetchTaskBundle>>, keepAc
   testPointCheckpoint.value = bundle.t.status === 'awaiting_test_point_confirmation' ? bundle.testPointFresh : null
   coverage.value = bundle.coverageFresh
   if (!bundle.d.length) return
-  if (!keepActiveIfPresent) {
+  if (newRevision) {
+    activeDraftTab.value = String(latestDraft.id)
+  } else if (!keepActiveIfPresent) {
     if (!activeDraftTab.value) activeDraftTab.value = String(bundle.d[0].id)
   } else if (!bundle.d.some((x) => String(x.id) === activeDraftTab.value)) {
     activeDraftTab.value = String(bundle.d[0].id)
@@ -219,6 +233,10 @@ const {
   confirmingTestPoints,
   applyDialogVisible,
   selectedRevision,
+  reviseDialogVisible,
+  selectedReview,
+  openReviseDialog,
+  confirmRevise,
   retryModelDialogVisible,
   finalizeConflictDialogVisible,
   finalizeConflicts,
@@ -246,6 +264,7 @@ const {
   events,
   revisions,
   pendingRevisions,
+  latestReview,
   checkpoint,
   testPointCheckpoint,
   activeDraftTab,
@@ -288,6 +307,7 @@ function shouldStopPostGen(status?: string) {
   return [
     'reviewing',
     'optimizing',
+    'revising',
     'reviewed',
     'failed',
     'finalized',
@@ -309,7 +329,7 @@ function startPostGenerationConfirmation(id: number) {
     await refreshLight()
     if (isStale()) return
     const status = task.value!.status
-    if (status === 'reviewing' || status === 'optimizing') {
+    if (status === 'reviewing' || status === 'optimizing' || status === 'revising') {
       startPolling()
       cancelPostGenerationConfirmation()
       return
@@ -615,6 +635,7 @@ onUnmounted(() => {
         <el-button :loading="acting" @click="onFinalize">终版</el-button>
       </template>
       <template v-else-if="task.status === 'reviewed'">
+        <el-button v-if="canRevise" type="primary" :loading="acting" @click="openReviseDialog">按评审修订</el-button>
         <el-button type="primary" :loading="acting" @click="onOptimize">优化 Prompt</el-button>
         <el-button :loading="acting" @click="onRegenerate">再生成</el-button>
         <el-button type="success" :loading="acting" @click="onFinalize">终版</el-button>
@@ -633,7 +654,7 @@ onUnmounted(() => {
         </el-tag>
       </template>
 
-      <el-button v-if="pendingRevisions.length" type="warning" :loading="acting" @click="openApplyDialog()">
+      <el-button v-if="pendingRevisions.length && task.status !== 'revising'" type="warning" :loading="acting" @click="openApplyDialog()">
         查看新版 Prompt（{{ pendingRevisions.length }}）
       </el-button>
     </div>
@@ -678,7 +699,10 @@ onUnmounted(() => {
           :project-id="task?.project_id ?? projectId"
           :latest-review="latestReview"
           :revisions="revisions"
-          :can-apply-revision="task?.status !== 'finalized'"
+          :can-apply-revision="task?.status !== 'finalized' && task?.status !== 'revising'"
+          :can-revise="canRevise"
+          :acting="acting"
+          @revise="openReviseDialog"
           @apply-revision="openApplyDialog"
         />
       </el-col>
@@ -687,6 +711,9 @@ onUnmounted(() => {
     <TaskActionDialogs
       v-model:apply-visible="applyDialogVisible"
       :selected-revision="selectedRevision"
+      v-model:revise-visible="reviseDialogVisible"
+      :selected-review="selectedReview"
+      @confirm-revise="confirmRevise"
       v-model:retry-model-visible="retryModelDialogVisible"
       :models="models"
       :default-model-id="task?.model_id ?? null"

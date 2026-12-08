@@ -393,12 +393,15 @@ def test_point_generate_messages_and_default_prompts_align_with_scenario_contrac
     assert "TC-001-01" in user_content
     assert "### 测试数据（若有）" not in user_content
     assert "### 测试步骤\n" not in user_content
+    assert "通常 2~3 条" not in user_content
+    assert "按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条" in user_content
 
     assert "不涉及具体测试数据" in _LEAN_GENERATE_SYSTEM
     assert "预期业务结果" in _LEAN_GENERATE_SYSTEM
 
     prompts_dir = Path(__file__).resolve().parents[1] / "app" / "default_prompts"
     gen_md = (prompts_dir / "generate.md").read_text(encoding="utf-8")
+    tp_md = (prompts_dir / "test_points.md").read_text(encoding="utf-8")
     rev_md = (prompts_dir / "review.md").read_text(encoding="utf-8")
     opt_md = (prompts_dir / "optimize.md").read_text(encoding="utf-8")
 
@@ -407,6 +410,9 @@ def test_point_generate_messages_and_default_prompts_align_with_scenario_contrac
     assert "### 预期业务结果" in gen_md
     assert "### 待确认项" in gen_md
     assert "规则引用" in gen_md
+    assert "对象与条件显式具名" in gen_md
+    assert "克制误标待确认" in gen_md
+    assert "若规则分支复杂，可适当扩充" in tp_md
     assert "场景质量与数据边界（25 分）" in rev_md
     assert "[REQ]" in rev_md
     assert "测试场景" in opt_md
