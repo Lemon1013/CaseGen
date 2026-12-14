@@ -34,6 +34,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -42,7 +43,7 @@ from urllib.parse import quote
 import httpx
 
 from app import config
-from app.services.llm_http import select_environment_proxy
+from app.services.llm_http import prepare_loopback_request, select_environment_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,10 @@ _SAFE_ERROR_TYPES = frozenset({
 })
 
 _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# DshHub service spaces auto-sleep and return 502/503 while Traefik wakes the container (§6.2-6.3).
+_WAKEUP_RETRY_STATUS = frozenset({502, 503})
+_WAKEUP_MAX_RETRIES = 4
+_WAKEUP_INITIAL_BACKOFF_SEC = 1.5
 
 _STATUS_CATEGORY: dict[int, str] = {
     400: "bad_response",
@@ -272,6 +277,7 @@ def _create_client(
     *,
     timeout: httpx.Timeout | float,
     transport: httpx.BaseTransport | None,
+    verify: bool = True,
 ) -> httpx.Client:
     """Build a sync httpx client with explicit environment proxy routing."""
 
@@ -280,11 +286,14 @@ def _create_client(
         if transport is None:
             # Each call targets one absolute request URL; an explicit transport
             # avoids httpx's broken NO_PROXY mounts without disabling TLS env.
+            proxy = None if not verify else select_environment_proxy(url)
             owned_transport = httpx.HTTPTransport(
-                proxy=select_environment_proxy(url), trust_env=True
+                proxy=proxy, verify=verify, trust_env=verify
             )
             transport = owned_transport
-        return httpx.Client(timeout=timeout, transport=transport, trust_env=True)
+        return httpx.Client(
+            timeout=timeout, transport=transport, verify=verify, trust_env=verify
+        )
     except (httpx.InvalidURL, httpx.HTTPError, ImportError, ValueError, OSError) as exc:
         if owned_transport is not None:
             try:
@@ -642,6 +651,35 @@ def _iter_prompt_events(
 # ---------------------------------------------------------------------------
 
 
+# Per-call runtime override (populated by AgentConfig resolver; thread/async safe).
+_runtime_override: ContextVar[Optional[dict[str, Any]]] = ContextVar(
+    "dsh_runtime_override", default=None
+)
+
+
+@contextmanager
+def override_runtime_config(
+    *,
+    base_url: Optional[str] = None,
+    api_token: Optional[str] = None,
+    first_token_timeout_sec: Optional[int] = None,
+) -> Iterator[None]:
+    """Temporarily override DSH connection parameters within the current thread/task."""
+    token = _runtime_override.set(
+        {
+            "base_url": (base_url or "").strip().rstrip("/") or None,
+            "api_token": (api_token or "").strip() or None,
+            "first_token_timeout_sec": (
+                int(first_token_timeout_sec) if first_token_timeout_sec else None
+            ),
+        }
+    )
+    try:
+        yield
+    finally:
+        _runtime_override.reset(token)
+
+
 def _auth_headers() -> dict[str, str]:
     """Injection point for a future DSH build with authEnabled=true.
 
@@ -650,7 +688,8 @@ def _auth_headers() -> dict[str, str]:
     """
 
     headers = {"Accept": "application/json"}
-    token = (getattr(config, "DSH_API_TOKEN", "") or "").strip()
+    override = _runtime_override.get() or {}
+    token = (override.get("api_token") or getattr(config, "DSH_API_TOKEN", "") or "").strip()
     if token:
         headers["Authorization"] = "Bearer " + token
     return headers
@@ -665,12 +704,17 @@ def _stream_headers() -> dict[str, str]:
 def _request_timeout() -> httpx.Timeout:
     # The first token can take 5-8 minutes while DSH loads a model, so the read
     # timeout must stay far above the LLM defaults.  Connect stays short.
-    read = float(getattr(config, "AGENT_FIRST_TOKEN_TIMEOUT_SEC", 600))
+    override = _runtime_override.get() or {}
+    read = float(
+        override.get("first_token_timeout_sec")
+        or getattr(config, "AGENT_FIRST_TOKEN_TIMEOUT_SEC", 600)
+    )
     return httpx.Timeout(connect=10.0, read=max(30.0, read), write=30.0, pool=30.0)
 
 
 def _url(path: str) -> str:
-    base = (getattr(config, "DSH_BASE_URL", "") or "").rstrip("/")
+    override = _runtime_override.get() or {}
+    base = (override.get("base_url") or getattr(config, "DSH_BASE_URL", "") or "").rstrip("/")
     if not base:
         raise AgentGatewayError(_category_message("configuration"), category="configuration")
     return base + "/" + path.lstrip("/")
@@ -881,26 +925,48 @@ class DshAgentGateway:
         _guard_auth_circuit()
         url = _url(path)
         client_transport = transport if transport is not None else _default_transport
-        try:
-            with _create_client(
-                url, timeout=timeout or _request_timeout(), transport=client_transport
-            ) as client:
-                response = client.request(
-                    method,
-                    url,
-                    json=dict(json_body) if json_body is not None else None,
-                    headers=dict(headers or _auth_headers()),
-                )
-        except httpx.TimeoutException:
-            logger.warning("DSH 请求超时。")
-            raise AgentGatewayError(
-                _category_message("timeout"), category="timeout", retryable=True
-            ) from None
-        except httpx.HTTPError:
-            logger.warning("DSH 请求发生传输层错误。")
-            raise AgentGatewayError(
-                _category_message("network_error"), category="network_error", retryable=True
-            ) from None
+        effective_url, effective_headers, extensions, verify_tls = prepare_loopback_request(
+            url,
+            headers or _auth_headers(),
+            using_custom_transport=(client_transport is not None),
+        )
+        max_attempts = 1 + max(0, int(_WAKEUP_MAX_RETRIES))
+        response: Optional[httpx.Response] = None
+        for attempt in range(max_attempts):
+            try:
+                with _create_client(
+                    effective_url,
+                    timeout=timeout or _request_timeout(),
+                    transport=client_transport,
+                    verify=verify_tls,
+                ) as client:
+                    response = client.request(
+                        method,
+                        effective_url,
+                        json=dict(json_body) if json_body is not None else None,
+                        headers=effective_headers,
+                        extensions=extensions or None,
+                    )
+            except httpx.TimeoutException:
+                logger.warning("DSH 请求超时。")
+                raise AgentGatewayError(
+                    _category_message("timeout"), category="timeout", retryable=True
+                ) from None
+            except httpx.HTTPError:
+                logger.warning("DSH 请求发生传输层错误。")
+                raise AgentGatewayError(
+                    _category_message("network_error"), category="network_error", retryable=True
+                ) from None
+            if (
+                response.status_code in _WAKEUP_RETRY_STATUS
+                and attempt < max_attempts - 1
+            ):
+                delay = max(0.0, float(_WAKEUP_INITIAL_BACKOFF_SEC)) * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            break
+        assert response is not None
         if response.status_code >= 400:
             raise _error_from_response(response)
         auth_circuit.record_success()
@@ -1139,9 +1205,17 @@ class DshAgentGateway:
         url = _url("/sessions/" + quote(str(session_id), safe="") + "/prompt-stream")
         turn_stats = stats if stats is not None else DshTurnStats()
         client_transport = transport if transport is not None else _default_transport
+        effective_url, effective_headers, extensions, verify_tls = prepare_loopback_request(
+            url,
+            _stream_headers(),
+            using_custom_transport=(client_transport is not None),
+        )
         try:
             with _create_client(
-                url, timeout=_request_timeout(), transport=client_transport
+                effective_url,
+                timeout=_request_timeout(),
+                transport=client_transport,
+                verify=verify_tls,
             ) as client:
                 prompt_body: dict[str, Any] = {"prompt": str(prompt), "mode": "normal"}
                 provider, model_name = _split_model(model)
@@ -1151,9 +1225,10 @@ class DshAgentGateway:
                     prompt_body["model"] = model_name
                 with client.stream(
                     "POST",
-                    url,
+                    effective_url,
                     json=prompt_body,
-                    headers=_stream_headers(),
+                    headers=effective_headers,
+                    extensions=extensions or None,
                 ) as response:
                     if response.status_code >= 400:
                         response.read()
@@ -1452,3 +1527,30 @@ def delete_workspace(
     transport: Optional[httpx.BaseTransport] = None,
 ) -> bool:
     return gateway.delete_workspace(workspace_id, transport=transport)
+
+
+def test_connection(
+    *,
+    base_url: Optional[str] = None,
+    api_token: Optional[str] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+) -> tuple[bool, str]:
+    """Verify DSH connectivity by fetching /models under optional config overrides."""
+    try:
+        with override_runtime_config(
+            base_url=base_url,
+            api_token=api_token,
+            first_token_timeout_sec=30,
+        ):
+            data = gateway.list_models(transport=transport)
+        models = data.get("models") if isinstance(data, Mapping) else None
+        count = len(models) if isinstance(models, list) else 0
+        default_model = (
+            str(data.get("defaultModel") or "").strip() if isinstance(data, Mapping) else ""
+        )
+        detail = f"连接成功，发现 {count} 个可用模型"
+        if default_model:
+            detail += f"（默认：{default_model}）"
+        return True, detail
+    except AgentGatewayError as exc:
+        return False, str(exc)

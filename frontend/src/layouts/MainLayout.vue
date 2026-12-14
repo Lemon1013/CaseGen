@@ -7,15 +7,18 @@ import {
   Cpu,
   ChatDotRound,
   Check,
+  Document,
   EditPen,
   DataAnalysis,
   Connection,
+  Flag,
   List,
   ArrowDown,
   ArrowRight,
   UserFilled,
   SwitchButton,
   Tickets,
+  Monitor,
   SetUp,
   Upload,
   Grid,
@@ -46,6 +49,9 @@ const projectQuery = computed(() => {
 
 const useCaseItems = [
   { path: '/dashboard', label: '数据看板', icon: DataAnalysis, adminOnly: true },
+  { path: '/req-monitor', label: '需求监控', icon: Monitor },
+  { path: '/versions', label: '版本交付', icon: Flag },
+  { path: '/requirements', label: '需求管理', icon: Document },
   { path: '/', label: '用例生成', icon: Tickets },
   { path: '/tasks', label: '生成任务', icon: List },
   { path: '/agent', label: 'Agent 对话', icon: ChatDotRound },
@@ -62,6 +68,7 @@ const platformItems = [
 
 const systemItems = [
   { path: '/spaces', label: '项目管理', icon: Grid, adminOnly: true },
+  { path: '/agent-configs', label: 'Agent 配置', icon: SetUp, adminOnly: true },
   { path: '/prompts', label: '提示词管理', icon: EditPen },
   { path: '/models', label: '模型配置', icon: Cpu, adminOnly: true },
   { path: '/users', label: '用户管理', icon: UserFilled, adminOnly: true },

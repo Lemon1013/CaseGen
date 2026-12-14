@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { listRequirements, type RequirementItem } from '../../api/requirements'
+import { listVersions, type VersionItem } from '../../api/versions'
 import { ApiError } from '../../api/client'
 import type {
   AgentConversationItem,
@@ -15,8 +16,11 @@ import { useAgentChatStore } from '../../stores/agentChatStore'
 import { parseAgentCaseGroups } from './parseAgentCases'
 import {
   CASE_CONFLICT_STRATEGY_OPTIONS,
+  REQUIREMENT_TYPE_OPTIONS,
   caseStatusLabel,
+  versionStatusLabel,
   type CaseConflictStrategy,
+  type RequirementType,
 } from '../../utils/caseDictionaries'
 
 const props = defineProps<{
@@ -49,8 +53,11 @@ const selectedRequirementId = ref<number | null>(null)
 const conflictStrategy = ref<CaseConflictStrategy>('error')
 const newTitle = ref('')
 const newDescription = ref('')
+const newVersionId = ref<number | null>(null)
+const newRequirementType = ref<RequirementType>('feature')
 
 const requirements = ref<RequirementItem[]>([])
+const versions = ref<VersionItem[]>([])
 const requirementsLoading = ref(false)
 const submitting = ref(false)
 const errorMessage = ref('')
@@ -143,9 +150,13 @@ function buildNewRequirementPrefill(messageId: string) {
 async function fetchProjectRequirements(targetProjectId: number) {
   requirementsLoading.value = true
   try {
-    const rows = await listRequirements(targetProjectId)
+    const [rows, verRows] = await Promise.all([
+      listRequirements(targetProjectId),
+      listVersions({ project_id: targetProjectId, include_archived: false }).catch(() => [] as VersionItem[]),
+    ])
     if (!mounted.value || !props.modelValue || snapshotProjectId.value !== props.projectId) return
     requirements.value = rows
+    versions.value = verRows
     if (rows.length) {
       const hasSelected = rows.some((item) => item.id === selectedRequirementId.value)
       if (!hasSelected) selectedRequirementId.value = rows[0].id
@@ -185,6 +196,8 @@ watch(
     targetMode.value = 'existing_requirement'
     conflictStrategy.value = 'error'
     selectedRequirementId.value = null
+    newVersionId.value = null
+    newRequirementType.value = 'feature'
     if (props.messageId) {
       buildNewRequirementPrefill(props.messageId)
     }
@@ -248,6 +261,8 @@ async function handleSubmit() {
           target_mode: 'new_requirement',
           requirement_title: newTitle.value.trim(),
           requirement_description: newDescription.value.trim(),
+          version_id: newVersionId.value,
+          requirement_type: newRequirementType.value,
           conflict_strategy: 'error',
         }
 
@@ -347,6 +362,35 @@ async function handleSubmit() {
             placeholder="请输入需求标题"
           />
         </el-form-item>
+        <div class="new-req-row">
+          <el-form-item label="需求类型">
+            <el-radio-group v-model="newRequirementType">
+              <el-radio-button
+                v-for="opt in REQUIREMENT_TYPE_OPTIONS"
+                :key="opt.value"
+                :value="opt.value"
+              >
+                {{ opt.label }}
+              </el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+          <el-form-item label="所属版本（可选）">
+            <el-select
+              v-model="newVersionId"
+              clearable
+              filterable
+              placeholder="可选：绑定交付版本"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="ver in versions"
+                :key="ver.id"
+                :label="`${ver.name}（${versionStatusLabel(ver.status)}）`"
+                :value="ver.id"
+              />
+            </el-select>
+          </el-form-item>
+        </div>
         <el-form-item label="新需求说明（已根据会话与附件自动预填，可编辑）">
           <el-input
             v-model="newDescription"
@@ -469,5 +513,11 @@ async function handleSubmit() {
   font-size: 12px;
   color: var(--el-color-warning-dark-2, #b88230);
   margin-bottom: 8px;
+}
+
+.new-req-row {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  gap: 12px;
 }
 </style>

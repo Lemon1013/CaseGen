@@ -12,6 +12,8 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.requirements import RequirementTypeLiteral
+
 
 class AgentConversationCreate(BaseModel):
     title: str = Field(default="", max_length=200)
@@ -177,6 +179,8 @@ class AgentSaveCasesIn(BaseModel):
     requirement_id: Optional[int] = Field(default=None, ge=1)
     requirement_title: Optional[str] = Field(default=None, max_length=200)
     requirement_description: Optional[str] = Field(default=None, max_length=20_000)
+    version_id: Optional[int] = Field(default=None, ge=1)
+    requirement_type: RequirementTypeLiteral = "feature"
     conflict_strategy: Literal["error", "overwrite", "skip"] = "error"
 
 

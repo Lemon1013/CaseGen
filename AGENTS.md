@@ -1,5 +1,29 @@
 # Repository Guidelines
 
+## 1. 项目坐标
+
+- **项目是什么**：CaseGen —— 面向金融/交易所等高严谨业务场景、质量优先的 AI 测试用例生成与管理平台（涵盖版本交付、需求管理、1:N 外部知识库检索、双人工检查点逐点流式生成、AI 独立评审、DSH Agent 多轮对话、用例库管理及多平台用例适配）。
+- **技术栈**：
+  - 前端：Vue 3.5 + TypeScript + Vite 8 + Vue Router 5 + Pinia 4 + Element Plus + `markdown-it` + `json5`
+  - 后端：Python 3.11+ + FastAPI + SQLModel + SQLite（`data/meta/app.db`）+ `httpx` + `pypdf` + `python-docx`
+  - 测试：`pytest` + `pytest-asyncio`
+- **包管理器**：
+  - 后端：`pip`（虚拟环境 `backend/.venv`，依赖清单 `backend/requirements.txt`；注意当前代码需兼容 `sqlmodel<0.0.30`）
+  - 前端：`npm`（Node.js 18+，锁文件 `frontend/package-lock.json`）
+- **仓库结构**：
+  - `docs/` —— 需求、设计规格、实施计划、评测说明与验收文档的唯一存放地
+  - `backend/app/` —— 后端生产代码（`api/`、`services/`、`models/`、`schemas/`、`default_prompts/`）
+  - `backend/tests/` —— 后端自动化测试代码，目录与测试命名（`test_<功能>.py`）与后端生产模块对齐
+  - `frontend/src/` —— 前端生产代码（`views/`、`components/`、`api/`、`router/`、`layouts/`、`stores/`、`composables/`、`utils/`）
+  - `deploy/` —— Win10 离线部署脚本与 DSH Agent 预设插件
+  - `tools/` —— 独立评测与运行验收脚本（保持独立）
+  - `fixtures/` —— 演示样例文档；`data/` —— 运行时 SQLite 与上传文件（不纳入版本控制）
+- **本机启动**：
+  - 一键脚本（Windows PowerShell，前端 `http://127.0.0.1:5051`、后端 `http://127.0.0.1:5050`）：仓库根目录执行 `.\start.ps1` 启动、`.\stop.ps1` 停止
+  - 手动双进程开发模式：
+    - 后端：`cd backend && .\.venv\Scripts\Activate.ps1 && uvicorn app.main:app --reload --host 0.0.0.0 --port 8000`
+    - 前端：`cd frontend && npm run dev`（默认 `http://127.0.0.1:5173`，`/api` 代理至 `8000`）
+
 ## 项目结构与模块划分
 
 CaseGen 是 Vue 3 + FastAPI 的单仓应用。`backend/app/api/` 放 REST 路由，`services/` 放 Wiki 摄入、混合检索、LLM 和任务流水线，`models/` 与 `schemas/` 分别放 SQLModel 实体和接口结构，`default_prompts/` 保存内置提示词。后端测试位于 `backend/tests/`。前端代码在 `frontend/src/`，按 `views/`、`components/`、`api/`、`router/` 和 `layouts/` 划分；静态资源位于 `src/assets/` 或 `public/`。`fixtures/` 提供演示文档，`docs/superpowers/` 保存设计规格与实施计划。`data/` 是运行时上传文件、Markdown Wiki 和 SQLite 数据，不纳入版本控制。
@@ -40,14 +64,23 @@ Python 使用四空格缩进、类型注解和 `snake_case`；类使用 `PascalC
 
 从 `backend/.env.example` 创建本地 `.env`，不要提交密钥。模型 API Key 存于本地 SQLite，`data/` 备份可能包含敏感信息。不要提交 `.venv/`、`node_modules/`、`frontend/dist/`、数据库或客户上传文档。
 
-## 主代理与子代理职责
+## 不可违背的铁律（Hard Rules）
 
-- 主代理只负责需求澄清、分析、规划、方案与架构设计、任务拆分、风险判断、代码审核、验收和结果汇总，不直接实施代码修改。
-- 任何需要创建、编辑或删除代码及相关配置、测试的任务，都必须由主代理委派给 `implementer`；即使改动很小，也不得由主代理直接实现。
-- 主代理委派实现前，应向 `implementer` 提供明确的方案、任务边界、相关文件和验收标准。
-- 后端调查优先委派给 `backend_explorer`，前端调查优先委派给 `frontend_explorer`；两个探索代理均保持只读。
-- `implementer` 负责代码实现、测试补充和相关验证，并向主代理报告修改内容、验证结果和剩余风险。
-- 实现完成后，主代理负责检查差异并可委派给 `reviewer` 做独立只读审查；审核发现的问题应再次交给 `implementer` 修复。
-- 不要让多个具有写权限的代理同时修改相同文件。可以并行执行相互独立的只读调查、测试分析和审查任务。
-- 主代理必须等待所需子代理完成、核对其结论并完成最终验收后再交付。
-- 如果当前客户端无法启动所需子代理，主代理应说明阻塞，不得改为自行实施代码。
+- **需求先行**：任何功能改动必须能追溯到一条需求编号（见第 4 节）。没有编号的需求，先建编号再写代码。
+- **文档同 Commit**：代码与 `docs/` 下的需求文档、用户说明、使用说明、测试用例必须在同一次提交中更新，不允许「代码先合、文档后补」。
+- **测试不减**：任何一次变更都不允许降低原有测试通过率。改坏了旧用例，要么修代码，要么走需求变更流程显式声明行为变更（见第 6 节）。
+- **最小 Diff**：不得借修 Bug 之名重构周边历史代码；不得顺手格式化无关文件。
+- **禁止项**：
+  - 严禁修改数据库历史迁移文件，结构变更一律新增迁移；
+  - 严禁在代码、文档、用例中写入密钥、Token、内网地址、真实用户数据；
+  - 严禁自动执行 `git push`、发布、删除分支等对外不可逆操作。
+- **权限分层**：
+  - ✅ 可自主执行：读文件、检索、跑测试、跑 lint、格式化、写文档与用例；
+  - ❓ 需求有歧义时先提问，不猜。
+
+## 沟通与输出约定
+
+- 全程用简体中文回复，代码标识符、命令、日志保持英文原文。
+- 回复先给结论与改动清单（改了哪些文件、对应哪个需求编号、跑了哪些用例），再给细节。
+- 遇到不确定的需求：列出你的理解 + 最多 3 个候选方案，让我选，不要自行拍板。
+- 发现自己此前写错的文档或用例，主动指出并修正，不静默略过。

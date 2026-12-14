@@ -6,6 +6,15 @@ DATA_DIR = Path(os.getenv("APP_DATA_DIR", ROOT / "data"))
 RAW_DIR = DATA_DIR / "raw" / "sources"
 META_DIR = DATA_DIR / "meta"
 DB_PATH = META_DIR / "app.db"
+REQ_MONITOR_DIR = DATA_DIR / "req_monitor"
+REQ_MONITOR_STORAGE = os.getenv("REQ_MONITOR_STORAGE", "local").strip().lower()
+REQ_MONITOR_RUNNER = os.getenv("REQ_MONITOR_RUNNER", "threadpool").strip().lower()
+REQ_MONITOR_INDEX = os.getenv("REQ_MONITOR_INDEX", "sqlite").strip().lower()
+REQ_MONITOR_MAX_CONCURRENT = max(1, int(os.getenv("REQ_MONITOR_MAX_CONCURRENT", "2")))
+REQ_MONITOR_MAX_ARCHIVE_BYTES = int(
+    os.getenv("REQ_MONITOR_MAX_ARCHIVE_BYTES", str(200 * 1024 * 1024))
+)
+REQ_MONITOR_MAX_ARCHIVE_FILES = max(10, int(os.getenv("REQ_MONITOR_MAX_ARCHIVE_FILES", "500")))
 LLM_DEFAULT_TIMEOUT_SEC = int(os.getenv("LLM_DEFAULT_TIMEOUT_SEC", "180"))
 RETRIEVE_TOP_K = int(os.getenv("RETRIEVE_TOP_K", "6"))
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "18000"))

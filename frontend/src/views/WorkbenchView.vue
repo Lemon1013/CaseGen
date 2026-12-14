@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listModels, MODELS_UPDATED_EVENT, type ModelConfig } from '../api/models'
 import { listPrompts, type PromptTemplate } from '../api/prompts'
 import { createTask, generateTask, optimizeRequirement } from '../api/tasks'
 import { listCases, type TestCaseItem } from '../api/cases'
 import { importRequirementDoc, listRequirements, type RequirementItem } from '../api/requirements'
+import { listVersions, type VersionItem } from '../api/versions'
 import { useProjectStore } from '../projectStore'
+import {
+  REQUIREMENT_TYPE_OPTIONS,
+  requirementTypeLabel,
+  requirementTypeTagType,
+  versionStatusLabel,
+  type RequirementType,
+} from '../utils/caseDictionaries'
 
+const route = useRoute()
 const router = useRouter()
 const projects = useProjectStore()
 const submitting = ref(false)
@@ -17,6 +26,7 @@ const loadingReferences = ref(false)
 const models = ref<ModelConfig[]>([])
 const prompts = ref<PromptTemplate[]>([])
 const requirements = ref<RequirementItem[]>([])
+const versions = ref<VersionItem[]>([])
 const referenceCases = ref<TestCaseItem[]>([])
 const selectedReferenceIds = ref<number[]>([])
 const referenceSearch = ref('')
@@ -73,10 +83,15 @@ const form = reactive({
   title: '', description: '', focusText: '', model_id: null as number | null,
   prompt_template_id: null as number | null, auto_review: false,
   requirement_id: null as number | null,
+  version_id: null as number | null,
+  requirement_type: 'feature' as RequirementType,
   generation_granularity: 'standard' as GenerationGranularity,
   test_dimensions: ['positive', 'negative', 'boundary'] as string[], reference_text: '',
   source_filename: null as string | null,
 })
+const selectedRequirementObj = computed(
+  () => requirements.value.find((item) => item.id === form.requirement_id) ?? null,
+)
 const importingDoc = ref(false)
 const docDragOver = ref(false)
 const docFileInput = ref<HTMLInputElement | null>(null)
@@ -125,10 +140,32 @@ async function searchReferences() {
   finally { loadingReferences.value = false }
 }
 
+function parsePositiveQuery(name: string): number | null {
+  const raw = Array.isArray(route.query[name]) ? route.query[name][0] : route.query[name]
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function applyRouteQueryPrefill() {
+  const qReqId = parsePositiveQuery('requirement_id')
+  if (qReqId != null && requirements.value.some((item) => item.id === qReqId)) {
+    form.requirement_id = qReqId
+    selectRequirement(qReqId)
+    return
+  }
+  const qVerId = parsePositiveQuery('version_id')
+  if (qVerId != null && !form.requirement_id && versions.value.some((item) => item.id === qVerId)) {
+    form.version_id = qVerId
+  }
+}
+
 async function loadOptions() {
   try {
-    const [modelsRows, promptRows, reqRows] = await Promise.all([
-      listModels(), listPrompts('generate'), listRequirements().catch(() => [] as RequirementItem[]),
+    const [modelsRows, promptRows, reqRows, verRows] = await Promise.all([
+      listModels(),
+      listPrompts('generate'),
+      listRequirements().catch(() => [] as RequirementItem[]),
+      listVersions({ include_archived: false }).catch(() => [] as VersionItem[]),
     ])
     models.value = modelsRows
     prompts.value = promptRows.filter((row) => row.is_active)
@@ -139,6 +176,8 @@ async function loadOptions() {
       null
     form.prompt_template_id = defaultPrompt?.id ?? null
     requirements.value = reqRows
+    versions.value = verRows
+    applyRouteQueryPrefill()
     await searchReferences()
   } catch (e) { ElMessage.error(`加载选项失败：${(e as Error).message}`) }
 }
@@ -146,7 +185,11 @@ async function loadOptions() {
 function selectRequirement(id: number | null) {
   const row = requirements.value.find((item) => item.id === id)
   if (!row) return
-  form.title = row.title; form.description = row.description; form.focusText = row.focus_tags.join(', ')
+  form.title = row.title
+  form.description = row.description
+  form.focusText = row.focus_tags.join(', ')
+  form.version_id = row.version_id ?? null
+  form.requirement_type = (row.requirement_type === 'bugfix' ? 'bugfix' : 'feature') as RequirementType
 }
 
 function pickImportFile() { docFileInput.value?.click() }
@@ -192,7 +235,7 @@ async function importDoc(file: File) {
       form.description = merged
     }
     if (!form.title.trim()) {
-      const nextTitle = result.title.slice(0, 120)
+      const nextTitle = result.title.slice(0, 200)
       form.title = nextTitle
       importedAutoTitle.value = nextTitle || null
     } else {
@@ -238,6 +281,8 @@ async function submit() {
       requirement_id: form.requirement_id, title: form.title.trim(), description: form.description.trim(),
       // Imported source file only applies to a brand-new requirement.
       source_filename: form.requirement_id ? null : (form.source_filename || null),
+      version_id: form.requirement_id ? undefined : form.version_id,
+      requirement_type: form.requirement_id ? undefined : form.requirement_type,
       focus_tags: tags(form.focusText), model_id: form.model_id, prompt_template_id: form.prompt_template_id,
       auto_review: form.auto_review, wiki_space_id: projects.defaultWikiSpaceId.value ?? undefined, generation_granularity: form.generation_granularity,
       test_dimensions: form.test_dimensions, reference_case_ids: selectedReferenceIds.value, reference_text: form.reference_text.trim(),
@@ -262,6 +307,15 @@ async function syncModelsAfterSwitch() {
     // 忽略后台刷新失败，保留当前表单选择
   }
 }
+
+watch(
+  () => [route.query.requirement_id, route.query.version_id],
+  () => {
+    if (requirements.value.length || versions.value.length) {
+      applyRouteQueryPrefill()
+    }
+  },
+)
 
 onMounted(() => {
   window.addEventListener(MODELS_UPDATED_EVENT, syncModelsAfterSwitch)
@@ -296,7 +350,42 @@ onUnmounted(() => {
           <el-form label-position="top" @submit.prevent>
             <el-form-item label="已有需求">
               <div class="requirement-field">
-                <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选" @change="selectRequirement"><el-option v-for="row in requirements" :key="row.id" :label="`#${row.id} · ${row.title}`" :value="row.id" /></el-select>
+                <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选（可按需求单号或标题搜索）" @change="selectRequirement">
+                  <el-option
+                    v-for="row in requirements"
+                    :key="row.id"
+                    :label="`${row.external_key ? `${row.external_key} · ` : ''}#${row.id} · ${row.title}`"
+                    :value="row.id"
+                  />
+                </el-select>
+                <div v-if="selectedRequirementObj" class="selected-req-badges">
+                  <el-tag
+                    v-if="selectedRequirementObj.external_key"
+                    type="primary"
+                    size="small"
+                    effect="light"
+                    class="font-mono"
+                  >
+                    需求单号：{{ selectedRequirementObj.external_key }}
+                  </el-tag>
+                  <el-tag v-else size="small" effect="plain" class="font-mono">
+                    需求编号：#{{ selectedRequirementObj.id }}
+                  </el-tag>
+                  <el-tag :type="requirementTypeTagType(selectedRequirementObj.requirement_type)" size="small" effect="light">
+                    {{ requirementTypeLabel(selectedRequirementObj.requirement_type) }}
+                  </el-tag>
+                  <el-tag v-if="selectedRequirementObj.version_name" size="small" effect="plain">
+                    版本：{{ selectedRequirementObj.version_name }}
+                  </el-tag>
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    @click="router.push({ path: `/requirements/${selectedRequirementObj.id}`, query: route.query.project_id ? { project_id: String(route.query.project_id) } : {} })"
+                  >
+                    查看需求详情 →
+                  </el-button>
+                </div>
                 <el-alert
                   v-if="form.requirement_id"
                   class="requirement-overwrite-alert"
@@ -308,7 +397,30 @@ onUnmounted(() => {
                 />
               </div>
             </el-form-item>
-            <el-form-item label="标题" required><el-input v-model="form.title" maxlength="120" show-word-limit /></el-form-item>
+            <div v-if="!form.requirement_id" class="new-req-meta-row">
+              <el-form-item label="需求类型">
+                <el-radio-group v-model="form.requirement_type">
+                  <el-radio-button
+                    v-for="opt in REQUIREMENT_TYPE_OPTIONS"
+                    :key="opt.value"
+                    :value="opt.value"
+                  >
+                    {{ opt.label }}
+                  </el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item label="所属版本（可选）">
+                <el-select v-model="form.version_id" clearable filterable placeholder="可选：绑定交付版本" style="width: 100%">
+                  <el-option
+                    v-for="ver in versions"
+                    :key="ver.id"
+                    :label="`${ver.name}（${versionStatusLabel(ver.status)}）`"
+                    :value="ver.id"
+                  />
+                </el-select>
+              </el-form-item>
+            </div>
+            <el-form-item label="标题" required><el-input v-model="form.title" maxlength="200" show-word-limit /></el-form-item>
             <el-form-item label="需求描述" required>
               <div class="description-field">
                 <div class="description-toolbar">
@@ -420,6 +532,25 @@ onUnmounted(() => {
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin-bottom: 16px;
+}
+
+.selected-req-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.new-req-meta-row {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .new-req-meta-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .step-item {

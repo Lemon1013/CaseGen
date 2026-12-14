@@ -41,6 +41,51 @@ const router = createRouter({
           meta: { title: '数据看板', description: '全站运营与用例生成质量概览', adminOnly: true, skipProjectGate: true },
         },
         {
+          path: 'versions',
+          name: 'versions',
+          component: () => import('../views/VersionsView.vue'),
+          meta: {
+            title: '版本交付',
+            description: '管理版本交付计划、关联子需求与双平台链接，按版本维度追溯全流程与产物',
+          },
+        },
+        {
+          path: 'versions/:id',
+          name: 'version-detail',
+          component: () => import('../views/VersionDetailView.vue'),
+          meta: {
+            title: '版本详情',
+            description: '查看版本需求变更、交付文档在线预览、章节 Diff 对比、未关联变更与下游产物',
+          },
+        },
+        {
+          path: 'req-monitor',
+          name: 'req-monitor',
+          component: () => import('../views/ReqMonitorView.vue'),
+          meta: {
+            title: '需求监控',
+            description: '监控交付压缩包解析、文档章节 Diff、Jira 匹配汇总与自动同步版本流水线',
+          },
+        },
+        {
+          path: 'requirements',
+          name: 'requirements',
+          component: () => import('../views/RequirementsView.vue'),
+          meta: {
+            title: '需求管理',
+            description: '管理项目下的新功能与问题修复需求，绑定版本与双平台链接，追踪全流程进展',
+          },
+        },
+        {
+          path: 'requirements/:id',
+          name: 'requirement-detail',
+          component: () => import('../views/RequirementDetailView.vue'),
+          meta: {
+            title: '需求详情与编辑',
+            description: '编辑需求基本信息、查看 4 类来源属性明细与全流程下游产物',
+          },
+        },
+        {
           path: 'account/security',
           name: 'account-security',
           component: () => import('../views/AccountSecurityView.vue'),
@@ -111,6 +156,12 @@ const router = createRouter({
           name: 'space-management',
           component: () => import('../views/SpaceManagementView.vue'),
           meta: { title: '项目管理', description: '管理项目与多外部知识库连接配置', adminOnly: true, skipProjectGate: true },
+        },
+        {
+          path: 'agent-configs',
+          name: 'agent-configs',
+          component: () => import('../views/AgentConfigView.vue'),
+          meta: { title: 'Agent 配置', description: '按系统全局与项目/模块维度管理 Agent 底座、Skill 与 Prompt 配置', adminOnly: true, skipProjectGate: true },
         },
         {
           path: 'prompts',

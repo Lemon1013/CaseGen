@@ -1,5 +1,6 @@
 import { api } from './client'
-import { taskStatusLabel, taskStatusTagType } from '../utils/caseDictionaries'
+import { taskStatusLabel, taskStatusTagType, type RequirementType } from '../utils/caseDictionaries'
+import type { ExternalLinkItem } from './requirements'
 
 export interface ReviewResult {
   id: number
@@ -34,6 +35,9 @@ export interface TaskItem {
   title: string | null
   description: string | null
   focus_tags: string[]
+  version_id?: number | null
+  version_name?: string | null
+  requirement_type?: RequirementType | string
   citation_count: number
   latest_draft_snippet: string | null
   latest_draft_version: number | null
@@ -65,6 +69,10 @@ export interface TaskCreate {
   test_dimensions?: string[]
   reference_case_ids?: number[]
   reference_text?: string
+  version_id?: number | null
+  requirement_type?: RequirementType
+  requirement_links?: ExternalLinkItem[]
+  defect_links?: ExternalLinkItem[]
 }
 
 export interface DraftCaseStep {
@@ -302,8 +310,12 @@ function _projectQuery(projectId?: number | null): string {
   return `?project_id=${projectId}`
 }
 
-export function listTasks() {
-  return api<TaskItem[]>('/api/tasks')
+export function listTasks(opts?: { requirement_id?: number; version_id?: number }) {
+  const query = new URLSearchParams()
+  if (opts?.requirement_id != null) query.set('requirement_id', String(opts.requirement_id))
+  if (opts?.version_id != null) query.set('version_id', String(opts.version_id))
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return api<TaskItem[]>(`/api/tasks${suffix}`)
 }
 
 export function getTask(id: number, projectId?: number | null) {

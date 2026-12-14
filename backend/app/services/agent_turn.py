@@ -36,6 +36,11 @@ from app import config
 from app.db import get_engine
 from app.models.entities import AgentConversation, AgentMessage, Project
 from app.services import agent_gateway
+from app.services.agent_config import (
+    EffectiveAgentConfig,
+    build_agent_instruction_prefix,
+    resolve_agent_config,
+)
 from app.services.agent_gateway import (
     AgentGatewayError,
     DshTurnStats,
@@ -469,9 +474,15 @@ def _build_prompt(
     skill_name: Optional[str],
     attachments: Optional[list[dict[str, Any]]] = None,
     external_knowledge_block: str = "",
+    agent_instruction_prefix: Optional[str] = None,
 ) -> str:
+    prefix = (
+        agent_instruction_prefix
+        if agent_instruction_prefix is not None
+        else skill_prompt_prefix(skill_name or "")
+    )
     return (
-        skill_prompt_prefix(skill_name or "")
+        prefix
         + _knowledge_prompt_block(attachments or [])
         + (external_knowledge_block or "")
         + ("请先阅读本轮附件，再协助进行测试设计。\n" if attachments and not (user_text or "").strip() else "")
@@ -484,7 +495,12 @@ def _build_prompt(
 # ---------------------------------------------------------------------------
 
 
-def _watchdog(handle: TurnHandle, stop_event: threading.Event) -> None:
+def _watchdog(
+    handle: TurnHandle,
+    stop_event: threading.Event,
+    *,
+    stall_timeout_sec: Optional[int] = None,
+) -> None:
     """Fail a turn that receives no DSH frame at all for too long.
 
     DSH's own watchdog is a stall timer, not a wall clock, and it emits a
@@ -493,7 +509,10 @@ def _watchdog(handle: TurnHandle, stop_event: threading.Event) -> None:
     so this only fires when the socket itself goes silent.
     """
 
-    budget = max(10.0, float(getattr(config, "AGENT_STALL_TIMEOUT_SEC", 300)))
+    budget = max(
+        10.0,
+        float(stall_timeout_sec or getattr(config, "AGENT_STALL_TIMEOUT_SEC", 300)),
+    )
     while not stop_event.wait(min(1.0, budget)):
         if handle.seconds_since_activity() >= budget:
             handle.stall_dead = True
@@ -592,8 +611,30 @@ def run_turn(
 
         raw_user_text = inputs["prompt"] or ""
         attachments = inputs.get("attachments") or []
+        raw_project_id = inputs.get("project_id")
+        resolved_pid: Optional[int] = None
+        try:
+            if raw_project_id is not None and str(raw_project_id).strip().isdigit():
+                resolved_pid = int(str(raw_project_id).strip())
+        except (TypeError, ValueError):
+            resolved_pid = None
+
+        effective_cfg: Optional[EffectiveAgentConfig] = None
+        instruction_prefix: Optional[str] = None
+        with Session(get_engine()) as cfg_session:
+            effective_cfg = resolve_agent_config(
+                cfg_session,
+                project_id=resolved_pid,
+                module_key="case_generation",
+            )
+            instruction_prefix = build_agent_instruction_prefix(
+                cfg_session,
+                effective_cfg,
+                override_skill=inputs.get("skill_name"),
+            )
+
         external_knowledge_block = _resolve_external_knowledge_block(
-            inputs.get("project_id"), raw_user_text
+            raw_project_id, raw_user_text
         )
         prompt = (
             _build_prompt(
@@ -601,6 +642,7 @@ def run_turn(
                 inputs.get("skill_name"),
                 attachments,
                 external_knowledge_block=external_knowledge_block,
+                agent_instruction_prefix=instruction_prefix,
             )
             if raw_user_text.strip() or attachments
             else ""
@@ -622,7 +664,24 @@ def run_turn(
         # The global semaphore bounds concurrent DSH turns.  The per-conversation
         # mutex is deliberately NOT held here: a turn lasts minutes and the API
         # layer already rejects a second message with 409 while status is busy.
-        with agent_gateway.agent_semaphore.acquire():
+        runtime_ctx = (
+            agent_gateway.override_runtime_config(
+                base_url=effective_cfg.base_url,
+                api_token=effective_cfg.api_token,
+                first_token_timeout_sec=effective_cfg.first_token_timeout_sec,
+            )
+            if effective_cfg is not None
+            else nullcontext()
+        )
+        effective_model = inputs.get("model") or (
+            effective_cfg.default_model if effective_cfg and effective_cfg.default_model else None
+        )
+        effective_preset = (
+            (effective_cfg.agent_preset if effective_cfg else "")
+            or getattr(config, "AGENT_PRESET", "")
+            or None
+        )
+        with agent_gateway.agent_semaphore.acquire(), runtime_ctx:
             agent_stream.status(conversation_id, status=_BUSY_STATUS, message=_STATUS_STREAMING)
             dsh_session_id = str(inputs.get("dsh_session_id") or "").strip()
             if not dsh_session_id:
@@ -650,9 +709,9 @@ def run_turn(
                         project_id=project_id,
                         workspace_dir=ws_dir,
                         title=inputs.get("title") or "",
-                        model=inputs.get("model"),
+                        model=effective_model,
                         workspace_id=ws_id,
-                        agent_preset=getattr(config, "AGENT_PRESET", "") or None,
+                        agent_preset=effective_preset,
                         transport=transport,
                     )
                     dsh_session_id = provisioned.session_id
@@ -683,6 +742,11 @@ def run_turn(
             watchdog_thread = threading.Thread(
                 target=_watchdog,
                 args=(active_handle, stop_event),
+                kwargs={
+                    "stall_timeout_sec": (
+                        effective_cfg.stall_timeout_sec if effective_cfg is not None else None
+                    )
+                },
                 name="agent-stall-" + conversation_id[:8],
                 daemon=True,
             )

@@ -16,6 +16,7 @@ import { useSseStream, type SseStreamPayload } from '../composables/useSseStream
 import { useDraftDepthSync } from '../composables/useDraftDepthSync'
 import { useTaskActions } from '../composables/useTaskActions'
 import { formatDateTime as formatTime } from '../utils/datetime'
+import { requirementTypeLabel, requirementTypeTagType } from '../utils/caseDictionaries'
 import TaskRetrievalConfirmCard from '../components/task/TaskRetrievalConfirmCard.vue'
 import TaskTestPointsEditorCard from '../components/task/TaskTestPointsEditorCard.vue'
 import TaskDraftViewerCard from '../components/task/TaskDraftViewerCard.vue'
@@ -612,8 +613,47 @@ onUnmounted(() => {
         <el-card shadow="never" class="block">
           <template #header>
             <div class="card-head">
-              <span>需求</span>
-              <span class="meta">更新于 {{ formatTime(task?.updated_at || '') }}</span>
+              <div class="req-head-left">
+                <span>需求</span>
+                <el-button
+                  v-if="task?.requirement_id"
+                  link
+                  type="primary"
+                  size="small"
+                  @click="router.push({ path: '/requirements', query: { ...route.query, requirement_id: String(task.requirement_id) } })"
+                >
+                  #{{ task.requirement_id }}
+                </el-button>
+                <el-tag
+                  v-if="task?.requirement_type"
+                  :type="requirementTypeTagType(task.requirement_type)"
+                  size="small"
+                  effect="light"
+                >
+                  {{ requirementTypeLabel(task.requirement_type) }}
+                </el-tag>
+                <el-button
+                  v-if="task?.version_id"
+                  link
+                  type="primary"
+                  size="small"
+                  @click="router.push({ path: '/versions', query: { ...route.query, version_id: String(task.version_id) } })"
+                >
+                  {{ task.version_name || `版本 #${task.version_id}` }}
+                </el-button>
+              </div>
+              <div class="req-head-right">
+                <el-button
+                  v-if="task?.status === 'finalized' && task?.requirement_id"
+                  link
+                  type="primary"
+                  size="small"
+                  @click="router.push({ path: '/cases', query: { ...route.query, requirement_id: String(task.requirement_id) } })"
+                >
+                  查看入库用例 →
+                </el-button>
+                <span class="meta">更新于 {{ formatTime(task?.updated_at || '') }}</span>
+              </div>
             </div>
           </template>
           <div class="req-desc">{{ task?.description || '-' }}</div>
@@ -713,6 +753,16 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.req-head-left,
+.req-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .meta {

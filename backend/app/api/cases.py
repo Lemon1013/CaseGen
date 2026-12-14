@@ -14,7 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.db import get_session
-from app.models.entities import CaseDraft, Requirement, TestCase, TestCaseOperationLog
+from app.models.entities import (
+    CaseDraft,
+    DeliveryVersion,
+    Requirement,
+    TestCase,
+    TestCaseOperationLog,
+)
 from app.schemas.tasks import (
     TestCaseCreate,
     TestCaseOperationLogOut,
@@ -121,6 +127,8 @@ def _load_export_cases(
     *,
     ids: list[int] | None,
     requirement_id: int | None,
+    version_id: int | None = None,
+    project_id: int | None = None,
 ) -> list[TestCase]:
     statement = select(TestCase).where(TestCase.status == "active")
     if ids is not None:
@@ -129,6 +137,18 @@ def _load_export_cases(
         statement = statement.where(TestCase.id.in_(ids))
     if requirement_id is not None:
         statement = statement.where(TestCase.requirement_id == requirement_id)
+    if version_id is not None:
+        statement = statement.where(
+            TestCase.requirement_id.in_(
+                select(Requirement.id).where(Requirement.version_id == version_id)
+            )
+        )
+    if project_id is not None:
+        statement = statement.where(
+            TestCase.requirement_id.in_(
+                select(Requirement.id).where(Requirement.project_id == project_id)
+            )
+        )
     rows = session.exec(statement).all()
     return stable_cases(rows)
 
@@ -183,6 +203,7 @@ def _export_response(content: str, filename: str = "casegen-cases.md") -> Respon
 def list_cases(
     project_id: int | None = Query(default=None, ge=1),
     requirement_id: int | None = Query(default=None, ge=1),
+    version_id: int | None = Query(default=None, ge=1),
     include_archived: bool = Query(default=False),
     keyword: str | None = Query(default=None, max_length=200),
     status: str | None = Query(default=None),
@@ -192,6 +213,12 @@ def list_cases(
     statement = select(TestCase)
     if requirement_id is not None:
         statement = statement.where(TestCase.requirement_id == requirement_id)
+    if version_id is not None:
+        statement = statement.where(
+            TestCase.requirement_id.in_(
+                select(Requirement.id).where(Requirement.version_id == version_id)
+            )
+        )
     if project_id is not None:
         statement = statement.where(TestCase.requirement_id.in_(select(Requirement.id).where(Requirement.project_id == project_id)))
     if status not in {None, "", "active", "archived"}:
@@ -223,11 +250,46 @@ def list_cases(
 @router.get("/export")
 def export_cases(
     request: Request,
+    project_id: int | None = Query(default=None, ge=1),
     ids: str | None = Query(default=None),
     requirement_id: int | None = Query(default=None, ge=1),
+    version_id: int | None = Query(default=None, ge=1),
     session: Session = Depends(get_session),
 ) -> Response:
-    rows = _load_export_cases(session, ids=_parse_ids(ids), requirement_id=requirement_id)
+    from app.services.projects import request_project_id, require_request_project
+
+    effective_project_id = project_id if project_id is not None else request_project_id(request)
+    parsed_ids = _parse_ids(ids)
+    if effective_project_id is not None:
+        require_request_project(request, effective_project_id)
+        if version_id is not None:
+            version = session.get(DeliveryVersion, version_id)
+            if version is None or version.project_id != effective_project_id:
+                raise HTTPException(status_code=404, detail="Version not found in project")
+        if requirement_id is not None:
+            req = session.get(Requirement, requirement_id)
+            if req is None or req.project_id != effective_project_id:
+                raise HTTPException(status_code=404, detail="Requirement not found in project")
+        if parsed_ids:
+            owned_ids = set(
+                session.exec(
+                    select(TestCase.id)
+                    .join(Requirement, TestCase.requirement_id == Requirement.id)
+                    .where(
+                        TestCase.id.in_(parsed_ids),
+                        Requirement.project_id == effective_project_id,
+                    )
+                ).all()
+            )
+            if len(owned_ids) != len(parsed_ids):
+                raise HTTPException(status_code=404, detail="Test case not found in project")
+    rows = _load_export_cases(
+        session,
+        ids=parsed_ids,
+        requirement_id=requirement_id,
+        version_id=version_id,
+        project_id=effective_project_id,
+    )
     if ids and not rows:
         raise HTTPException(status_code=409, detail="No active test cases selected for export")
     for row in rows:

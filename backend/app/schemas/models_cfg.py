@@ -39,3 +39,39 @@ class ModelOut(BaseModel):
 class ModelPingOut(BaseModel):
     ok: bool = True
     content: str = Field(default="")
+
+
+class DiscoveredModelItem(BaseModel):
+    id: str
+    owned_by: str = ""
+
+
+class ModelDiscoverIn(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    model_id: Optional[int] = None
+
+
+class ModelDiscoverOut(BaseModel):
+    models: list[DiscoveredModelItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class ModelBatchItemIn(BaseModel):
+    name: str = ""
+    model_name: str
+    is_default: bool = False
+
+
+class ModelBatchCreateIn(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    source_model_id: Optional[int] = None
+    protocol: Literal["chat_completions", "responses"] = "chat_completions"
+    items: list[ModelBatchItemIn] = Field(default_factory=list, max_length=200)
+    skip_existing: bool = True
+
+
+class ModelBatchCreateOut(BaseModel):
+    created: list[ModelOut] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)

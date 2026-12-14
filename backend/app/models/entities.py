@@ -305,11 +305,39 @@ class SourceChunk(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow)
 
 
+class DeliveryVersion(SQLModel, table=True):
+    """Project-scoped delivery version / release grouping requirements and assets."""
+
+    __tablename__ = "delivery_versions"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="projects.id", index=True)
+    name: str = Field(index=True)
+    description: str = Field(default="")
+    status: str = Field(default="planning", index=True)
+    target_date: Optional[str] = Field(default=None)
+    external_key: Optional[str] = Field(default=None, index=True)
+    source: str = Field(default="manual", index=True)
+    artifact_url: Optional[str] = Field(default=None)
+    monitor_delivery_id: Optional[int] = Field(default=None, index=True)
+    requirement_links_json: str = Field(default="[]")
+    defect_links_json: str = Field(default="[]")
+    released_at: Optional[datetime] = Field(default=None)
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow, sa_column_kwargs={"onupdate": _utcnow})
+
+    __table_args__ = (
+        Index("ix_delivery_versions_project_status", "project_id", "status"),
+    )
+
+
 class Requirement(SQLModel, table=True):
     __tablename__ = "requirements"
 
     id: Optional[int] = Field(default=None, primary_key=True)
     project_id: Optional[int] = Field(default=None, foreign_key="projects.id", index=True)
+    version_id: Optional[int] = Field(default=None, foreign_key="delivery_versions.id", index=True)
+    external_key: Optional[str] = Field(default=None, index=True)
     title: str
     description: str
     focus_tags_json: str = "[]"
@@ -317,8 +345,69 @@ class Requirement(SQLModel, table=True):
     # from an uploaded file.  The raw file is archived under raw/sources/, but
     # it is not a Document row and never enters Wiki ingestion.
     source_filename: Optional[str] = None
+    requirement_type: str = Field(default="feature", index=True)
+    status: str = Field(default="active", index=True)
+    change_class: Optional[str] = Field(default=None, index=True)
+    confidence: Optional[float] = Field(default=None)
+    evidence_mode: Optional[str] = Field(default=None)
+    citations_json: str = Field(default="[]")
+    gaps_json: str = Field(default="[]")
+    manual_edited_fields_json: str = Field(default="[]")
+    extra_json: str = Field(default="{}")
+    source_blocks_json: str = Field(default="{}")
+    requirement_links_json: str = Field(default="[]")
+    defect_links_json: str = Field(default="[]")
+    archived_at: Optional[datetime] = Field(default=None)
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow, sa_column_kwargs={"onupdate": _utcnow})
+
+    __table_args__ = (
+        Index("ix_requirements_project_version", "project_id", "version_id"),
+        Index("ix_requirements_project_status", "project_id", "status"),
+    )
+
+
+class ServiceToken(SQLModel, table=True):
+    """Project-scoped service account token for automated integrations (e.g. req_monitor)."""
+
+    __tablename__ = "service_tokens"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="projects.id", index=True)
+    name: str
+    token_prefix: str = Field(index=True)
+    token_hash: str = Field(unique=True, index=True)
+    scopes_json: str = Field(default='["req_monitor"]')
+    is_active: bool = Field(default=True, index=True)
+    expires_at: Optional[datetime] = Field(default=None)
+    last_used_at: Optional[datetime] = Field(default=None)
+    created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow, sa_column_kwargs={"onupdate": _utcnow})
+
+    __table_args__ = (
+        Index("ix_service_tokens_project_active", "project_id", "is_active"),
+    )
+
+
+class RequirementBaseline(SQLModel, table=True):
+    """Cross-version baseline master record keyed by (project_id, jira_key)."""
+
+    __tablename__ = "requirement_baselines"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="projects.id", index=True)
+    jira_key: str = Field(index=True)
+    latest_requirement_id: Optional[int] = Field(default=None, foreign_key="requirements.id")
+    latest_version_id: Optional[int] = Field(default=None, foreign_key="delivery_versions.id")
+    section_lineage_ids_json: str = Field(default="[]")
+    status: str = Field(default="active", index=True)
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow, sa_column_kwargs={"onupdate": _utcnow})
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "jira_key", name="uq_req_baselines_project_jira_key"),
+    )
 
 
 class GenerationTask(SQLModel, table=True):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -14,6 +15,7 @@ from app.services.llm_http import select_environment_proxy
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_BACKOFF_SEC = 1.5
+_VERSIONED_PATH_RE = re.compile(r"/v\d+(?:beta\d*)?(?:/openai)?$", re.IGNORECASE)
 
 
 class LLMError(Exception):
@@ -61,6 +63,108 @@ def build_responses_url(base_url: str) -> str:
     if root.endswith("/v1") or root.endswith("/v1beta"):
         return f"{root}/responses"
     return f"{root}/v1/responses"
+
+
+def build_models_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base_url to its GET /models endpoint."""
+    root = (base_url or "").strip().rstrip("/")
+    if not root:
+        raise LLMError("base_url is empty")
+    for suffix in ("/chat/completions", "/responses"):
+        if root.lower().endswith(suffix):
+            root = root[: -len(suffix)].rstrip("/")
+            break
+    if not root:
+        raise LLMError("base_url is empty")
+    if root.lower().endswith("/models"):
+        return root
+    if _VERSIONED_PATH_RE.search(root):
+        return f"{root}/models"
+    return f"{root}/v1/models"
+
+
+def _extract_remote_model_list(data: Any, url: str) -> list[dict[str, str]]:
+    """Extract normalized ``{id, owned_by}`` items from common gateway /models responses."""
+    raw_items: Any = None
+    if isinstance(data, list):
+        raw_items = data
+    elif isinstance(data, Mapping):
+        if isinstance(data.get("data"), list):
+            raw_items = data["data"]
+        elif isinstance(data.get("models"), list):
+            raw_items = data["models"]
+
+    if raw_items is None:
+        raise LLMError(f"无法识别的模型列表响应结构 ({url})")
+
+    results: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for item in raw_items:
+        model_id = ""
+        owned_by = ""
+        if isinstance(item, str):
+            model_id = item.strip()
+        elif isinstance(item, Mapping):
+            raw_id = item.get("id") or item.get("model")
+            if raw_id is not None and str(raw_id).strip():
+                model_id = str(raw_id).strip()
+            elif item.get("name") is not None:
+                model_id = str(item["name"]).strip()
+                if model_id.startswith("models/"):
+                    model_id = model_id[len("models/") :]
+            owned_by = str(item.get("owned_by") or item.get("provider") or "").strip()
+
+        if not model_id or model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
+        results.append({"id": model_id, "owned_by": owned_by})
+    return results
+
+
+def list_remote_models(
+    *,
+    base_url: str,
+    api_key: str = "",
+    timeout: float = 15.0,
+    transport: httpx.BaseTransport | None = None,
+    max_retries: int = 1,
+) -> list[dict[str, str]]:
+    """Fetch available models from an OpenAI-compatible gateway (/models)."""
+    url = build_models_url(base_url)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key:
+        headers["Authorization"] = f"Bearer {cleaned_key}"
+
+    attempts = max(1, int(max_retries) + 1)
+    last_error: Exception | None = None
+
+    with _create_client(url, timeout=timeout, transport=transport) as client:
+        for attempt in range(attempts):
+            try:
+                resp = client.get(url, headers=headers)
+                error = _response_error(resp, url)
+                if error is not None:
+                    raise error
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise LLMError(f"模型列表接口返回非 JSON 内容 ({url})") from exc
+                return _extract_remote_model_list(payload, url)
+            except _RetryableLLMError as exc:
+                last_error = exc
+            except httpx.TimeoutException as exc:
+                last_error = LLMError(f"获取模型列表超时 ({url}): {exc}")
+            except httpx.HTTPError as exc:
+                last_error = LLMError(f"获取模型列表失败 ({url}): {exc}")
+
+            if attempt + 1 < attempts:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if last_error is not None:
+                raise last_error
+
+    raise last_error or LLMError(f"获取模型列表失败 ({url})")
 
 
 def _response_error(resp: httpx.Response, url: str) -> LLMError | None:

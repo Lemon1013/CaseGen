@@ -309,6 +309,686 @@ def _migrate_0005_checkpoint_coverage_metadata(engine: Engine) -> None:
             )
 
 
+def _migrate_0006_delivery_versions_and_requirements(engine: Engine) -> None:
+    """Add delivery_versions table and requirement management columns idempotently."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS delivery_versions (
+                    id INTEGER PRIMARY KEY,
+                    project_id INTEGER NOT NULL,
+                    name VARCHAR NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status VARCHAR NOT NULL DEFAULT 'planning',
+                    target_date VARCHAR,
+                    requirement_links_json TEXT NOT NULL DEFAULT '[]',
+                    defect_links_json TEXT NOT NULL DEFAULT '[]',
+                    released_at DATETIME,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(project_id) REFERENCES projects(id)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_delivery_versions_project_id "
+                "ON delivery_versions (project_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_delivery_versions_name "
+                "ON delivery_versions (name)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_delivery_versions_status "
+                "ON delivery_versions (status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_delivery_versions_project_status "
+                "ON delivery_versions (project_id, status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_versions_project_name_norm "
+                "ON delivery_versions (project_id, lower(trim(name)))"
+            )
+        )
+
+        req_exists = conn.execute(
+            text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirements'"
+            )
+        ).first()
+        if req_exists is None:
+            return
+        req_cols = {
+            str(row[1])
+            for row in conn.execute(text('PRAGMA table_info("requirements")')).fetchall()
+        }
+        additions = (
+            ("version_id", "INTEGER"),
+            ("requirement_type", "VARCHAR NOT NULL DEFAULT 'feature'"),
+            ("status", "VARCHAR NOT NULL DEFAULT 'active'"),
+            ("requirement_links_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("defect_links_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("archived_at", "DATETIME"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in req_cols:
+                conn.execute(
+                    text(f'ALTER TABLE "requirements" ADD COLUMN "{col_name}" {col_def}')
+                )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_requirements_version_id "
+                "ON requirements (version_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_requirements_project_version "
+                "ON requirements (project_id, version_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_requirements_project_status "
+                "ON requirements (project_id, status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_requirements_requirement_type "
+                "ON requirements (requirement_type)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_requirements_status "
+                "ON requirements (status)"
+            )
+        )
+
+
+def _migrate_0007_req_monitor_platform_api(engine: Engine) -> None:
+    """Add Phase 1 req-monitor platform columns, service_tokens and requirement_baselines."""
+    with engine.begin() as conn:
+        ver_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_versions'")
+        ).first()
+        if ver_exists is not None:
+            ver_cols = {
+                str(row[1])
+                for row in conn.execute(text('PRAGMA table_info("delivery_versions")')).fetchall()
+            }
+            ver_additions = (
+                ("external_key", "VARCHAR"),
+                ("source", "VARCHAR NOT NULL DEFAULT 'manual'"),
+                ("artifact_url", "VARCHAR"),
+                ("monitor_delivery_id", "INTEGER"),
+            )
+            for col_name, col_def in ver_additions:
+                if col_name not in ver_cols:
+                    conn.execute(
+                        text(f'ALTER TABLE "delivery_versions" ADD COLUMN "{col_name}" {col_def}')
+                    )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_delivery_versions_external_key "
+                    "ON delivery_versions (external_key)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_delivery_versions_source "
+                    "ON delivery_versions (source)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_versions_project_external_key "
+                    "ON delivery_versions (project_id, external_key) "
+                    "WHERE external_key IS NOT NULL AND trim(external_key) <> ''"
+                )
+            )
+
+        req_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requirements'")
+        ).first()
+        if req_exists is not None:
+            req_cols = {
+                str(row[1])
+                for row in conn.execute(text('PRAGMA table_info("requirements")')).fetchall()
+            }
+            req_additions = (
+                ("external_key", "VARCHAR"),
+                ("change_class", "VARCHAR"),
+                ("confidence", "REAL"),
+                ("evidence_mode", "VARCHAR"),
+                ("citations_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("gaps_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("manual_edited_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("extra_json", "TEXT NOT NULL DEFAULT '{}'"),
+            )
+            for col_name, col_def in req_additions:
+                if col_name not in req_cols:
+                    conn.execute(
+                        text(f'ALTER TABLE "requirements" ADD COLUMN "{col_name}" {col_def}')
+                    )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_requirements_external_key "
+                    "ON requirements (external_key)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_requirements_change_class "
+                    "ON requirements (change_class)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_requirements_version_external_key "
+                    "ON requirements (version_id, external_key) "
+                    "WHERE version_id IS NOT NULL AND external_key IS NOT NULL AND trim(external_key) <> ''"
+                )
+            )
+
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS service_tokens (
+                    id INTEGER PRIMARY KEY,
+                    project_id INTEGER NOT NULL,
+                    name VARCHAR NOT NULL,
+                    token_prefix VARCHAR NOT NULL,
+                    token_hash VARCHAR NOT NULL UNIQUE,
+                    scopes_json TEXT NOT NULL DEFAULT '["req_monitor"]',
+                    is_active BOOLEAN NOT NULL DEFAULT 1,
+                    expires_at DATETIME,
+                    last_used_at DATETIME,
+                    created_by INTEGER,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(project_id) REFERENCES projects(id),
+                    FOREIGN KEY(created_by) REFERENCES users(id)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_service_tokens_project_active "
+                "ON service_tokens (project_id, is_active)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_service_tokens_token_hash "
+                "ON service_tokens (token_hash)"
+            )
+        )
+
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS requirement_baselines (
+                    id INTEGER PRIMARY KEY,
+                    project_id INTEGER NOT NULL,
+                    jira_key VARCHAR NOT NULL,
+                    latest_requirement_id INTEGER,
+                    latest_version_id INTEGER,
+                    section_lineage_ids_json TEXT NOT NULL DEFAULT '[]',
+                    status VARCHAR NOT NULL DEFAULT 'active',
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(project_id) REFERENCES projects(id),
+                    FOREIGN KEY(latest_requirement_id) REFERENCES requirements(id),
+                    FOREIGN KEY(latest_version_id) REFERENCES delivery_versions(id)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_req_baselines_project_jira_key "
+                "ON requirement_baselines (project_id, jira_key)"
+            )
+        )
+
+
+def _migrate_0008_req_monitor_core_tables(engine: Engine) -> None:
+    """Create the 9 requirement-monitor core tables and indexes idempotently."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS monitor_configs (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL UNIQUE,
+            enabled BOOLEAN NOT NULL DEFAULT 0,
+            artifactory_url VARCHAR NOT NULL DEFAULT '',
+            artifactory_repo VARCHAR NOT NULL DEFAULT '',
+            path_pattern VARCHAR NOT NULL DEFAULT '',
+            version_regex VARCHAR NOT NULL DEFAULT '(V?\\d+\\.\\d+\\.\\d+)',
+            artifactory_token VARCHAR NOT NULL DEFAULT '',
+            webhook_secret VARCHAR NOT NULL DEFAULT '',
+            quiet_window_minutes INTEGER NOT NULL DEFAULT 5,
+            completion_marker VARCHAR NOT NULL DEFAULT '',
+            last_poll_cursor VARCHAR,
+            last_polled_at DATETIME,
+            jira_url VARCHAR NOT NULL DEFAULT '',
+            jira_auth_type VARCHAR NOT NULL DEFAULT 'pat',
+            jira_email VARCHAR NOT NULL DEFAULT '',
+            jira_token VARCHAR NOT NULL DEFAULT '',
+            jira_acceptance_field VARCHAR NOT NULL DEFAULT '',
+            jira_removed_statuses_json TEXT NOT NULL DEFAULT '["Won''t Do", "Rejected"]',
+            doc_rules_json TEXT NOT NULL DEFAULT '{}',
+            revision_rules_json TEXT NOT NULL DEFAULT '{}',
+            noise_headings_json TEXT NOT NULL DEFAULT '["目录", "修订记录", "变更记录", "版本历史"]',
+            diff_similarity_threshold REAL NOT NULL DEFAULT 0.45,
+            first_version_top_k INTEGER NOT NULL DEFAULT 10,
+            low_confidence_threshold REAL NOT NULL DEFAULT 0.6,
+            low_confidence_tag VARCHAR NOT NULL DEFAULT 'AI待确认',
+            gitlab_enabled BOOLEAN NOT NULL DEFAULT 0,
+            gitlab_url VARCHAR NOT NULL DEFAULT '',
+            gitlab_project_id VARCHAR NOT NULL DEFAULT '',
+            gitlab_token VARCHAR NOT NULL DEFAULT '',
+            notify_webhook_url VARCHAR NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(project_id) REFERENCES projects(id)
+        )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_monitor_configs_project_id ON monitor_configs (project_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_deliveries (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            config_id INTEGER,
+            version VARCHAR NOT NULL,
+            trigger_source VARCHAR NOT NULL DEFAULT 'manual_upload',
+            archive_filename VARCHAR NOT NULL DEFAULT '',
+            archive_key VARCHAR NOT NULL DEFAULT '',
+            sha256 VARCHAR NOT NULL DEFAULT '',
+            status VARCHAR NOT NULL DEFAULT 'DETECTED',
+            failed_stage VARCHAR,
+            error_message TEXT,
+            stabilize_until DATETIME,
+            base_delivery_id INTEGER,
+            platform_version_id INTEGER,
+            evidence_mode VARCHAR NOT NULL DEFAULT 'fulltext',
+            skip_jira BOOLEAN NOT NULL DEFAULT 0,
+            use_llm BOOLEAN NOT NULL DEFAULT 1,
+            stage_metrics_json TEXT NOT NULL DEFAULT '{}',
+            parse_logs_json TEXT NOT NULL DEFAULT '[]',
+            summary_counts_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(project_id) REFERENCES projects(id),
+            FOREIGN KEY(config_id) REFERENCES monitor_configs(id),
+            FOREIGN KEY(platform_version_id) REFERENCES delivery_versions(id)
+        )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_monitor_deliveries_project_version ON monitor_deliveries (project_id, version)",
+        "CREATE INDEX IF NOT EXISTS ix_monitor_deliveries_project_status ON monitor_deliveries (project_id, status)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_documents (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL,
+            doc_identity VARCHAR NOT NULL,
+            filename VARCHAR NOT NULL,
+            doc_type VARCHAR NOT NULL DEFAULT 'OTHER',
+            diff_status VARCHAR NOT NULL DEFAULT 'ADDED',
+            sha256 VARCHAR NOT NULL DEFAULT '',
+            raw_key VARCHAR NOT NULL DEFAULT '',
+            md_key VARCHAR NOT NULL DEFAULT '',
+            preview_key VARCHAR NOT NULL DEFAULT '',
+            revision_rows_json TEXT NOT NULL DEFAULT '[]',
+            added_revisions_json TEXT NOT NULL DEFAULT '[]',
+            audit_warnings_json TEXT NOT NULL DEFAULT '[]',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_documents_delivery_id ON monitor_documents (delivery_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_doc_sections (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL,
+            document_id INTEGER NOT NULL,
+            section_lineage_id VARCHAR NOT NULL,
+            heading_path VARCHAR NOT NULL,
+            numbering VARCHAR NOT NULL DEFAULT '',
+            title_norm VARCHAR NOT NULL DEFAULT '',
+            level INTEGER NOT NULL DEFAULT 1,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            content_md TEXT NOT NULL DEFAULT '',
+            content_hash VARCHAR NOT NULL DEFAULT '',
+            page_start INTEGER,
+            page_end INTEGER,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id),
+            FOREIGN KEY(document_id) REFERENCES monitor_documents(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_doc_sections_delivery_id ON monitor_doc_sections (delivery_id)",
+        "CREATE INDEX IF NOT EXISTS ix_monitor_doc_sections_lineage ON monitor_doc_sections (section_lineage_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_change_units (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL,
+            document_id INTEGER,
+            doc_identity VARCHAR NOT NULL DEFAULT '',
+            doc_type VARCHAR NOT NULL DEFAULT 'REQUIREMENT',
+            section_lineage_id VARCHAR NOT NULL,
+            heading_path VARCHAR NOT NULL DEFAULT '',
+            change_type VARCHAR NOT NULL DEFAULT 'MODIFIED',
+            old_section_id INTEGER,
+            new_section_id INTEGER,
+            old_text TEXT NOT NULL DEFAULT '',
+            new_text TEXT NOT NULL DEFAULT '',
+            diff_text TEXT NOT NULL DEFAULT '',
+            pages_json TEXT NOT NULL DEFAULT '[]',
+            substantive BOOLEAN NOT NULL DEFAULT 1,
+            is_unclaimed BOOLEAN NOT NULL DEFAULT 0,
+            ignored BOOLEAN NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id),
+            FOREIGN KEY(document_id) REFERENCES monitor_documents(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_change_units_delivery_id ON monitor_change_units (delivery_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_manifest_items (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL,
+            row_no INTEGER NOT NULL DEFAULT 0,
+            jira_key VARCHAR NOT NULL,
+            remark TEXT NOT NULL DEFAULT '',
+            issuetype VARCHAR NOT NULL DEFAULT '',
+            jira_snapshot_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_manifest_items_delivery_id ON monitor_manifest_items (delivery_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_req_snapshots (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL,
+            project_id INTEGER NOT NULL,
+            jira_key VARCHAR NOT NULL,
+            issuetype VARCHAR NOT NULL DEFAULT 'Story',
+            requirement_type VARCHAR NOT NULL DEFAULT 'feature',
+            title VARCHAR NOT NULL DEFAULT '',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            confidence REAL NOT NULL DEFAULT 0.5,
+            evidence_mode VARCHAR NOT NULL DEFAULT 'fulltext',
+            change_class VARCHAR NOT NULL DEFAULT 'first_import',
+            platform_req_id INTEGER,
+            sync_status VARCHAR NOT NULL DEFAULT 'pending',
+            error_message TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id),
+            FOREIGN KEY(project_id) REFERENCES projects(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_req_snapshots_delivery_id ON monitor_req_snapshots (delivery_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_req_change_links (
+            id INTEGER PRIMARY KEY,
+            snapshot_id INTEGER NOT NULL,
+            change_unit_id INTEGER NOT NULL,
+            relation VARCHAR NOT NULL DEFAULT 'RELATED',
+            score REAL NOT NULL DEFAULT 0.0,
+            reason TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(snapshot_id) REFERENCES monitor_req_snapshots(id),
+            FOREIGN KEY(change_unit_id) REFERENCES monitor_change_units(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_req_change_links_snapshot_id ON monitor_req_change_links (snapshot_id)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_req_section_links (
+            id INTEGER PRIMARY KEY,
+            snapshot_id INTEGER NOT NULL,
+            section_id INTEGER NOT NULL,
+            section_lineage_id VARCHAR NOT NULL DEFAULT '',
+            role VARCHAR NOT NULL DEFAULT 'PRIMARY',
+            is_manual BOOLEAN NOT NULL DEFAULT 0,
+            FOREIGN KEY(snapshot_id) REFERENCES monitor_req_snapshots(id),
+            FOREIGN KEY(section_id) REFERENCES monitor_doc_sections(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_req_section_links_snapshot_id ON monitor_req_section_links (snapshot_id)",
+    )
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+
+
+def _migrate_0009_requirement_source_blocks(engine: Engine) -> None:
+    """Add ``source_blocks_json`` to ``requirements`` for 4-block structured sourcing."""
+    with engine.begin() as conn:
+        cols = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info('requirements')")).fetchall()
+        }
+        if "source_blocks_json" not in cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE requirements "
+                    "ADD COLUMN source_blocks_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            )
+
+
+def _migrate_0010_im_channels_members_and_chats(engine: Engine) -> None:
+    """Create IM channel, project member, monitor chat/message tables and extend monitor_configs."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS im_channels (
+            id INTEGER PRIMARY KEY,
+            name VARCHAR NOT NULL,
+            provider VARCHAR NOT NULL DEFAULT 'wps',
+            base_url VARCHAR NOT NULL DEFAULT '',
+            app_id VARCHAR NOT NULL DEFAULT '',
+            app_secret VARCHAR NOT NULL DEFAULT '',
+            callback_secret VARCHAR NOT NULL DEFAULT '',
+            public_base_url VARCHAR NOT NULL DEFAULT '',
+            extra_config_json TEXT NOT NULL DEFAULT '{}',
+            is_enabled BOOLEAN NOT NULL DEFAULT 1,
+            is_default BOOLEAN NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_im_channels_provider ON im_channels (provider)",
+        """
+        CREATE TABLE IF NOT EXISTS project_members (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            name VARCHAR NOT NULL,
+            role VARCHAR NOT NULL DEFAULT 'qa',
+            im_provider VARCHAR NOT NULL DEFAULT 'wps',
+            im_user_id VARCHAR NOT NULL DEFAULT '',
+            im_account VARCHAR NOT NULL DEFAULT '',
+            auto_invite_to_group BOOLEAN NOT NULL DEFAULT 1,
+            platform_user_id INTEGER,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(project_id) REFERENCES projects(id),
+            FOREIGN KEY(platform_user_id) REFERENCES users(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_project_members_project_provider ON project_members (project_id, im_provider)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_im_chats (
+            id INTEGER PRIMARY KEY,
+            delivery_id INTEGER NOT NULL UNIQUE,
+            project_id INTEGER NOT NULL,
+            version VARCHAR NOT NULL,
+            channel_id INTEGER,
+            provider VARCHAR NOT NULL DEFAULT 'wps',
+            chat_id VARCHAR NOT NULL DEFAULT '',
+            chat_name VARCHAR NOT NULL DEFAULT '',
+            invited_members_json TEXT NOT NULL DEFAULT '[]',
+            status VARCHAR NOT NULL DEFAULT 'creating',
+            notified_received_at DATETIME,
+            notified_done_at DATETIME,
+            last_error TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(delivery_id) REFERENCES monitor_deliveries(id),
+            FOREIGN KEY(project_id) REFERENCES projects(id),
+            FOREIGN KEY(channel_id) REFERENCES im_channels(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_im_chats_project_version ON monitor_im_chats (project_id, version)",
+        """
+        CREATE TABLE IF NOT EXISTS monitor_im_messages (
+            id INTEGER PRIMARY KEY,
+            chat_row_id INTEGER NOT NULL,
+            direction VARCHAR NOT NULL DEFAULT 'outbound',
+            external_msg_id VARCHAR,
+            sender_im_id VARCHAR NOT NULL DEFAULT '',
+            sender_name VARCHAR NOT NULL DEFAULT '',
+            msg_type VARCHAR NOT NULL DEFAULT 'version_received',
+            content TEXT NOT NULL DEFAULT '',
+            mentioned_bot BOOLEAN NOT NULL DEFAULT 0,
+            linked_req_id INTEGER,
+            agent_status VARCHAR NOT NULL DEFAULT 'ignored',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(chat_row_id) REFERENCES monitor_im_chats(id),
+            FOREIGN KEY(linked_req_id) REFERENCES requirements(id),
+            CONSTRAINT uq_monitor_im_messages_chat_ext_id UNIQUE (chat_row_id, external_msg_id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_monitor_im_messages_chat_row_id ON monitor_im_messages (chat_row_id)",
+    )
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+        mc_cols = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info('monitor_configs')")).fetchall()
+        }
+        additions = [
+            ("im_notify_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("im_channel_id", "INTEGER"),
+            (
+                "im_group_name_template",
+                "VARCHAR NOT NULL DEFAULT '[{project_name}] {version} 需求分析群'",
+            ),
+            ("im_notify_on_manual_upload", "BOOLEAN NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in additions:
+            if col_name not in mc_cols:
+                conn.execute(text(f"ALTER TABLE monitor_configs ADD COLUMN {col_name} {col_def}"))
+
+
+def _migrate_0011_agent_configs(engine) -> None:
+    """Create agent_configs table for multi-project, multi-module Agent management (REQ-AGT-CFG-001)."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS agent_configs (
+            id INTEGER PRIMARY KEY,
+            name VARCHAR NOT NULL,
+            project_id INTEGER,
+            module_key VARCHAR NOT NULL DEFAULT 'global',
+            runtime_type VARCHAR NOT NULL DEFAULT 'dsh',
+            is_enabled BOOLEAN NOT NULL DEFAULT 1,
+            base_url VARCHAR NOT NULL DEFAULT '',
+            api_token VARCHAR NOT NULL DEFAULT '',
+            agent_preset VARCHAR NOT NULL DEFAULT '',
+            default_model VARCHAR NOT NULL DEFAULT '',
+            first_token_timeout_sec INTEGER,
+            stall_timeout_sec INTEGER,
+            max_concurrent INTEGER,
+            skills_json TEXT NOT NULL DEFAULT '[]',
+            prompt_template_id INTEGER,
+            system_prompt TEXT NOT NULL DEFAULT '',
+            extra_config_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(project_id) REFERENCES projects(id),
+            FOREIGN KEY(prompt_template_id) REFERENCES prompt_templates(id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_agent_configs_project_module ON agent_configs (project_id, module_key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_configs_global_module ON agent_configs (module_key) WHERE project_id IS NULL",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_configs_project_module ON agent_configs (project_id, module_key) WHERE project_id IS NOT NULL",
+    )
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+
+
+def _migrate_0012_dshhub_spaces(engine) -> None:
+    """Create dshhub_settings, dshhub_spaces and link agent_configs.dshhub_space_id (REQ-DSHHUB-001)."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS dshhub_settings (
+            id INTEGER PRIMARY KEY,
+            console_url VARCHAR NOT NULL DEFAULT '',
+            management_token VARCHAR NOT NULL DEFAULT '',
+            management_token_prefix VARCHAR NOT NULL DEFAULT '',
+            default_image VARCHAR NOT NULL DEFAULT '',
+            default_limits_json TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS dshhub_spaces (
+            id INTEGER PRIMARY KEY,
+            remote_space_id VARCHAR NOT NULL UNIQUE,
+            name VARCHAR NOT NULL,
+            slug VARCHAR NOT NULL DEFAULT '',
+            status VARCHAR NOT NULL DEFAULT 'pending',
+            base_url VARCHAR NOT NULL DEFAULT '',
+            api_prefix VARCHAR NOT NULL DEFAULT '/api/v1',
+            data_token VARCHAR NOT NULL DEFAULT '',
+            data_token_prefix VARCHAR NOT NULL DEFAULT '',
+            model_source VARCHAR NOT NULL DEFAULT '',
+            model_summary_json TEXT NOT NULL DEFAULT '{}',
+            model_key_hint VARCHAR NOT NULL DEFAULT '',
+            image VARCHAR NOT NULL DEFAULT '',
+            limits_json TEXT NOT NULL DEFAULT '{}',
+            instance_status VARCHAR NOT NULL DEFAULT '',
+            last_error TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            poll_after_ms INTEGER NOT NULL DEFAULT 2000,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_dshhub_spaces_status ON dshhub_spaces (status)",
+        "CREATE INDEX IF NOT EXISTS ix_dshhub_spaces_slug ON dshhub_spaces (slug)",
+    )
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+        ac_cols = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info('agent_configs')")).fetchall()
+        }
+        if "dshhub_space_id" not in ac_cols:
+            conn.execute(text("ALTER TABLE agent_configs ADD COLUMN dshhub_space_id INTEGER"))
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_agent_configs_dshhub_space_id ON agent_configs (dshhub_space_id)")
+        )
+
+
 VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
     ("0001_v2_refactor_baseline", "Record v2 refactor baseline", _noop_baseline_migration),
     (
@@ -330,6 +1010,41 @@ VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
         "0005_checkpoint_coverage_metadata",
         "Add coverage_metadata_json column to task_test_point_checkpoints",
         _migrate_0005_checkpoint_coverage_metadata,
+    ),
+    (
+        "0006_delivery_versions_and_requirements",
+        "Add delivery_versions table and requirement management columns",
+        _migrate_0006_delivery_versions_and_requirements,
+    ),
+    (
+        "0007_req_monitor_platform_api",
+        "Add req-monitor platform API columns, service_tokens and requirement_baselines",
+        _migrate_0007_req_monitor_platform_api,
+    ),
+    (
+        "0008_req_monitor_core_tables",
+        "Create requirement monitor config, delivery, document, section, diff and snapshot tables",
+        _migrate_0008_req_monitor_core_tables,
+    ),
+    (
+        "0009_requirement_source_blocks",
+        "Add structured source_blocks_json column to requirements",
+        _migrate_0009_requirement_source_blocks,
+    ),
+    (
+        "0010_im_channels_members_and_chats",
+        "Create im_channels, project_members, monitor_im_chats, monitor_im_messages and extend monitor_configs",
+        _migrate_0010_im_channels_members_and_chats,
+    ),
+    (
+        "0011_agent_configs",
+        "Create agent_configs table for multi-project, multi-module Agent configuration",
+        _migrate_0011_agent_configs,
+    ),
+    (
+        "0012_dshhub_spaces",
+        "Create dshhub_settings, dshhub_spaces and add agent_configs.dshhub_space_id",
+        _migrate_0012_dshhub_spaces,
     ),
 )
 
@@ -1447,7 +2162,7 @@ def _ensure_default_wiki_space(engine: Engine) -> None:
 
 
 def init_db() -> None:
-    from app.models import entities  # noqa: F401
+    from app.models import agent_config, dshhub, entities, im, req_monitor  # noqa: F401
 
     engine = get_engine()
     is_fresh_db = not _has_business_tables(engine)

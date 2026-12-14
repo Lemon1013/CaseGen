@@ -7,15 +7,19 @@ from sqlmodel import Session, select
 from app.db import get_session
 from app.models.entities import (
     DataPool,
+    DeliveryVersion,
     GenerationTask,
     ManagedPlatformCase,
     PlatformProfile,
     PlatformRenderRun,
     Project,
     Requirement,
+    RequirementBaseline,
+    ServiceToken,
     WikiSpace,
 )
 from app.models.external_wiki import ProjectKnowledgeSource
+from app.models.req_monitor import MonitorConfig, MonitorDelivery
 from app.schemas.projects import ProjectCreate, ProjectOut, ProjectSpaceOut, ProjectUpdate
 from app.services.knowledge_providers.service import _is_source_configured
 from app.services.permissions import current_user, is_admin, require_admin
@@ -59,9 +63,14 @@ def _get(session: Session, project_id: int) -> Project:
 
 def _project_has_data(session: Session, project_id: int, space_ids: list[int]) -> bool:
     direct = (
+        (DeliveryVersion, DeliveryVersion.project_id),
         (Requirement, Requirement.project_id),
+        (RequirementBaseline, RequirementBaseline.project_id),
+        (ServiceToken, ServiceToken.project_id),
         (GenerationTask, GenerationTask.project_id),
         (ProjectKnowledgeSource, ProjectKnowledgeSource.project_id),
+        (MonitorConfig, MonitorConfig.project_id),
+        (MonitorDelivery, MonitorDelivery.project_id),
     )
     if any(session.exec(select(model.id).where(column == project_id)).first() is not None for model, column in direct):
         return True

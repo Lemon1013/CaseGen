@@ -17,6 +17,10 @@ import {
 } from '../api/knowledgeSources'
 import { useAuthStore } from '../authStore'
 import { useProjectStore } from '../projectStore'
+import ImChannelsDrawer from '../components/delivery/ImChannelsDrawer.vue'
+import MonitorConfigDrawer from '../components/delivery/MonitorConfigDrawer.vue'
+import ProjectMembersDrawer from '../components/delivery/ProjectMembersDrawer.vue'
+import ServiceTokensDrawer from '../components/delivery/ServiceTokensDrawer.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -32,6 +36,32 @@ const form = reactive({ name: '', slug: '', description: '' })
 // 1:N 多异构外部知识源管理抽屉状态
 const sourceDrawer = ref(false)
 const currentSourceProject = ref<Project | null>(null)
+const tokenDrawer = ref(false)
+const currentTokenProject = ref<Project | null>(null)
+const monitorDrawer = ref(false)
+const currentMonitorProject = ref<Project | null>(null)
+const memberDrawer = ref(false)
+const currentMemberProject = ref<Project | null>(null)
+const imChannelsDrawer = ref(false)
+
+function openServiceTokens(project: Project) {
+  currentTokenProject.value = project
+  tokenDrawer.value = true
+}
+
+function openMonitorConfig(project: Project) {
+  currentMonitorProject.value = project
+  monitorDrawer.value = true
+}
+
+function openProjectMembers(project: Project) {
+  currentMemberProject.value = project
+  memberDrawer.value = true
+}
+
+function openProjectAgentConfigs(project: Project) {
+  void router.push({ path: '/agent-configs', query: { scope_project_id: String(project.id) } })
+}
 const sourcesLoading = ref(false)
 const sourceSaving = ref(false)
 const testingConnection = ref(false)
@@ -442,6 +472,7 @@ async function remove(row: Project) {
       </div>
       <div class="actions">
         <el-button @click="refresh">刷新</el-button>
+        <el-button v-if="isAdmin" @click="imChannelsDrawer = true">IM 机器人配置</el-button>
         <el-button v-if="isAdmin" type="primary" @click="openForm()">新建项目</el-button>
       </div>
     </div>
@@ -476,10 +507,14 @@ async function remove(row: Project) {
             <el-switch :model-value="row.is_public" :loading="publicSavingId === row.id" @change="togglePublic(row, $event)" />
           </template>
         </el-table-column>
-        <el-table-column v-if="isAdmin" label="操作" width="280" fixed="right">
+        <el-table-column v-if="isAdmin" label="操作" width="520" fixed="right">
           <template #default="{ row }">
             <el-button link @click="openForm(row)">编辑</el-button>
             <el-button link type="primary" @click="openKnowledgeSources(row)">外部知识库</el-button>
+            <el-button link type="primary" @click="openMonitorConfig(row)">需求监控</el-button>
+            <el-button link type="primary" @click="openProjectAgentConfigs(row)">Agent 配置</el-button>
+            <el-button link type="primary" @click="openProjectMembers(row)">人员配置</el-button>
+            <el-button link type="primary" @click="openServiceTokens(row)">服务账号</el-button>
             <el-button link @click="toggleStatus(row)">{{ row.status === 'active' ? '归档' : '恢复' }}</el-button>
             <el-button link type="danger" @click="remove(row)">删除</el-button>
           </template>
@@ -706,6 +741,22 @@ async function remove(row: Project) {
         </section>
       </div>
     </el-drawer>
+    <ServiceTokensDrawer
+      v-model="tokenDrawer"
+      :project-id="currentTokenProject?.id ?? null"
+      :project-name="currentTokenProject?.name"
+    />
+    <MonitorConfigDrawer
+      v-model="monitorDrawer"
+      :project-id="currentMonitorProject?.id ?? null"
+      :project-name="currentMonitorProject?.name"
+    />
+    <ProjectMembersDrawer
+      v-model="memberDrawer"
+      :project-id="currentMemberProject?.id ?? null"
+      :project-name="currentMemberProject?.name"
+    />
+    <ImChannelsDrawer v-model="imChannelsDrawer" />
   </div>
 </template>
 
