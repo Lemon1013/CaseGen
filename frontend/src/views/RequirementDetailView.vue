@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -36,6 +37,7 @@ import {
 } from '../utils/caseDictionaries'
 import { formatDateTime as formatTime } from '../utils/datetime'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -183,7 +185,7 @@ async function load() {
     const [wf, tl, verRows] = await Promise.all([
       getRequirementWorkflow(requirementId.value),
       getRequirementTimeline(requirementId.value).catch(() => null),
-      listVersions({ include_archived: true }).catch(() => [] as VersionItem[]),
+      auth.canAccessPage('versions') ? listVersions({ include_archived: true }).catch(() => [] as VersionItem[]) : [],
     ])
     workflow.value = wf
     timeline.value = tl
@@ -320,6 +322,7 @@ function goCitation(docId?: number | null, sectionLineageId?: string | null) {
 }
 
 function goTask(taskId: number) {
+  if (!auth.canAccessPage('tasks')) return
   void router.push({
     path: `/tasks/${taskId}`,
     query: baseProjectQuery(),
@@ -410,9 +413,9 @@ onMounted(() => {
 
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-        <el-button v-if="req" :icon="Tickets" @click="goCases">查看用例库</el-button>
+        <el-button v-if="auth.canAccessPage('cases') && req" :icon="Tickets" @click="goCases">查看用例库</el-button>
         <el-button
-          v-if="req"
+          v-if="auth.canAccessPage('tasks') && req"
           type="primary"
           plain
           :icon="Promotion"
@@ -485,7 +488,7 @@ onMounted(() => {
             <div class="card-head-right">
               <span class="meta-muted">更新时间：{{ formatTime(req.updated_at) }}</span>
               <el-button
-                v-if="monitorLinkIds"
+                v-if="auth.canAccessPage('req-monitor') && monitorLinkIds"
                 size="small"
                 type="primary"
                 plain
@@ -545,7 +548,7 @@ onMounted(() => {
                     :value="ver.id"
                   />
                 </el-select>
-                <el-button v-if="form.version_id" link type="primary" @click="goVersion(form.version_id)">
+                <el-button v-if="auth.canAccessPage('versions') && form.version_id" link type="primary" @click="goVersion(form.version_id)">
                   查看版本
                 </el-button>
               </div>
@@ -595,7 +598,7 @@ onMounted(() => {
               size="small"
               type="primary"
               plain
-              :disabled="!req.version_id"
+              :disabled="!req.version_id || !auth.canAccessPage('versions')"
               @click="goCitation(cite.doc_id, cite.section_lineage_id)"
             >
               {{ cite.doc }} &gt; {{ cite.heading_path }}
@@ -690,7 +693,7 @@ onMounted(() => {
                     <span>{{ item.doc }} &gt; {{ item.heading_path }}</span>
                   </div>
                   <el-button
-                    v-if="req.version_id && (item.doc_id || item.section_lineage_id)"
+                    v-if="auth.canAccessPage('versions') && req.version_id && (item.doc_id || item.section_lineage_id)"
                     link
                     type="primary"
                     size="small"
@@ -813,7 +816,7 @@ onMounted(() => {
               </el-table-column>
               <el-table-column label="操作" width="80" fixed="right">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
+                  <el-button v-if="auth.canAccessPage('tasks')" link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -825,7 +828,7 @@ onMounted(() => {
                 有效 {{ summary.active_case_count }} 条 · 归档 {{ summary.archived_case_count }} 条
               </span>
               <div class="tab-toolbar-actions">
-                <el-button
+                <el-button v-if="auth.canAccessPage('cases')"
                   size="small"
                   :icon="Download"
                   :loading="exporting"
@@ -834,7 +837,7 @@ onMounted(() => {
                 >
                   导出 Markdown
                 </el-button>
-                <el-button size="small" type="primary" plain @click="goCases">前往用例库</el-button>
+                <el-button v-if="auth.canAccessPage('cases')" size="small" type="primary" plain @click="goCases">前往用例库</el-button>
               </div>
             </div>
             <el-table :data="workflow.cases" stripe size="small" empty-text="该需求暂无入库用例">

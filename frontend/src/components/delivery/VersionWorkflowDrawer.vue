@@ -148,6 +148,7 @@ function goVersionCases() {
 }
 
 function goTask(taskId: number) {
+  if (!auth.canAccessPage('tasks')) return
   emit('update:modelValue', false)
   void router.push({
     path: `/tasks/${taskId}`,
@@ -234,7 +235,7 @@ defineExpose({ reload: load })
         <div class="drawer-head-actions">
           <el-button size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button
-            v-if="version"
+            v-if="auth.canAccessPage('requirements') && version"
             size="small"
             type="primary"
             :icon="Plus"
@@ -243,7 +244,7 @@ defineExpose({ reload: load })
             新建子需求
           </el-button>
           <el-button
-            v-if="version"
+            v-if="auth.canAccessPage('requirements') && version"
             size="small"
             :icon="Link"
             @click="emit('bind-requirements', version.id)"
@@ -260,10 +261,10 @@ defineExpose({ reload: load })
           >
             导出版本用例
           </el-button>
-          <el-button v-if="version" size="small" :icon="List" @click="goVersionTasks">
+          <el-button v-if="auth.canAccessPage('tasks') && version" size="small" :icon="List" @click="goVersionTasks">
             查看版本任务
           </el-button>
-          <el-button v-if="version" size="small" :icon="Tickets" @click="goVersionCases">
+          <el-button v-if="auth.canAccessPage('cases') && version" size="small" :icon="Tickets" @click="goVersionCases">
             查看版本用例
           </el-button>
         </div>
@@ -391,10 +392,10 @@ defineExpose({ reload: load })
               </el-table-column>
               <el-table-column label="操作" width="230" fixed="right">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" @click.stop="emit('open-requirement', row.id)">
+                  <el-button v-if="auth.canAccessPage('requirements')" link type="primary" size="small" @click.stop="emit('open-requirement', row.id)">
                     流程进展
                   </el-button>
-                  <el-button
+                  <el-button v-if="auth.canAccessPage('tasks') && auth.canAccessPage('requirements')"
                     link
                     type="primary"
                     size="small"
@@ -404,7 +405,7 @@ defineExpose({ reload: load })
                   >
                     去生成用例
                   </el-button>
-                  <el-button link size="small" @click.stop="emit('edit-requirement', row)">
+                  <el-button v-if="auth.canAccessPage('requirements')" link size="small" @click.stop="emit('edit-requirement', row)">
                     编辑
                   </el-button>
                   <el-button
@@ -468,7 +469,7 @@ defineExpose({ reload: load })
               </el-table-column>
               <el-table-column label="操作" width="75" fixed="right">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
+                  <el-button v-if="auth.canAccessPage('tasks')" link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
                 </template>
               </el-table-column>
             </el-table>

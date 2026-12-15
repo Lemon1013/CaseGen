@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import {
   changePassword as changePasswordRequest,
   getAuthBootstrap,
+  getSession,
   login,
   logout,
   register as registerAccount,
@@ -36,6 +37,33 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => user.value !== null)
   const isAdmin = computed(() => user.value?.role === 'admin')
+
+  function canAccessPage(id: string) {
+    return isAdmin.value || user.value?.page_permissions?.includes(id) === true
+  }
+
+  const landingPath = computed(() => {
+    const first = ['tasks', 'agent', 'cases', 'req-monitor', 'versions', 'requirements', 'prompts']
+      .find(canAccessPage)
+    return first ? '/' + first : '/account/security'
+  })
+
+  let permissionFlight: Promise<void> | null = null
+  async function refreshPermissions() {
+    if (!user.value || isAdmin.value) return
+    if (permissionFlight) return permissionFlight
+    const epoch = getAuthEpoch()
+    permissionFlight = getSession().then(({ user: current }) => {
+      if (getAuthEpoch() !== epoch || current.id !== user.value?.id) return
+      user.value = current
+    }).catch((error) => {
+      // Temporary connection failures leave the last known menu in place.
+      if (error instanceof ApiError && error.status === 401) void handleUnauthorized(epoch)
+    }).finally(() => {
+      permissionFlight = null
+    })
+    return permissionFlight
+  }
 
   // Clear every bit of the previous account's client-side scope so a later
   // login cannot inherit its project_id (client.ts injects it into every
@@ -194,6 +222,9 @@ export const useAuthStore = defineStore('auth', () => {
     restoreUnavailable,
     isAuthenticated,
     isAdmin,
+    canAccessPage,
+    landingPath,
+    refreshPermissions,
     restoreSession,
     retryRestore,
     signIn,

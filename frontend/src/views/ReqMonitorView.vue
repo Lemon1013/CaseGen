@@ -210,6 +210,7 @@ async function handleRetry(row: MonitorDeliveryItem) {
 }
 
 function openVersionDetail(row: MonitorDeliveryItem) {
+  if (!auth.canAccessPage('versions')) return
   if (!row.platform_version_id) {
     ElMessage.info('该交付尚在流水线处理中，暂未同步平台版本')
     return
@@ -375,7 +376,7 @@ onUnmounted(() => {
               从失败阶段续跑
             </el-button>
             <el-button
-              v-if="row.platform_version_id"
+              v-if="row.platform_version_id && auth.canAccessPage('versions')"
               link
               type="primary"
               @click.stop="openVersionDetail(row)"

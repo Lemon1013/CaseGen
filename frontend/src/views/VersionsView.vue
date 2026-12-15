@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -30,6 +31,7 @@ import {
 } from '../utils/caseDictionaries'
 import { formatDateTime as formatTime } from '../utils/datetime'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -176,6 +178,7 @@ async function openCreateDialog() {
   versionForm.defect_links = []
   versionForm.requirement_ids = []
   versionDialogVisible.value = true
+  if (!auth.canAccessPage('requirements')) return
   loadingUnassigned.value = true
   try {
     unassignedRequirements.value = await listRequirements({ unassigned_version: true })
@@ -552,7 +555,7 @@ onMounted(load)
           />
         </el-form-item>
 
-        <el-form-item v-if="!editingVersion" label="初始关联未绑定需求（可选）">
+        <el-form-item v-if="!editingVersion && auth.canAccessPage('requirements')" label="初始关联未绑定需求（可选）">
           <el-select
             v-model="versionForm.requirement_ids"
             multiple

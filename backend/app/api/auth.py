@@ -17,6 +17,7 @@ from app.schemas.auth import (
     BootstrapOut,
     ChangePasswordBody,
     LoginBody,
+    PagePermissions,
     RegisterBody,
     RegistrationSettingIn,
     RegistrationSettingOut,
@@ -41,7 +42,8 @@ from app.services.auth import (
     user_count,
     verify_password,
 )
-from app.services.permissions import require_admin
+from app.services.page_permissions import save_page_permissions, user_page_permissions
+from app.services.permissions import ROLE_ADMIN, require_admin
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -51,12 +53,13 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 _DUMMY_PASSWORD_HASH = hash_password("casegen-invalid-login-dummy")
 
 
-def _user_out(user: User) -> AuthUserOut:
+def _user_out(user: User, session: Session) -> AuthUserOut:
     return AuthUserOut(
         id=int(user.id or 0),
         username=user.username,
         display_name=user.display_name or user.username,
         role=user.role,
+        page_permissions=None if user.role == ROLE_ADMIN else user_page_permissions(session).enabled,
     )
 
 
@@ -111,7 +114,7 @@ def bootstrap(request: Request, session: Session = Depends(get_session)) -> Boot
     setup_required = user_count(session) == 0
     return BootstrapOut(
         setup_required=setup_required,
-        user=_user_out(user) if user is not None else None,
+        user=_user_out(user, session) if user is not None else None,
         registration_enabled=(
             False if setup_required else get_registration_enabled(session)
         ),
@@ -147,7 +150,7 @@ def setup(
     )
     session.commit()
     _set_session_cookies(response, request, token, auth_session.expires_at)
-    return AuthSessionOut(user=_user_out(user), expires_at=auth_session.expires_at)
+    return AuthSessionOut(user=_user_out(user, session), expires_at=auth_session.expires_at)
 
 
 @router.post("/register", response_model=AuthSessionOut, status_code=status.HTTP_201_CREATED)
@@ -194,7 +197,7 @@ def register(
         session.rollback()
         raise
     _set_session_cookies(response, request, token, auth_session.expires_at)
-    return AuthSessionOut(user=_user_out(user), expires_at=auth_session.expires_at)
+    return AuthSessionOut(user=_user_out(user, session), expires_at=auth_session.expires_at)
 
 
 @router.post("/login", response_model=AuthSessionOut)
@@ -227,7 +230,7 @@ def login(
     )
     session.commit()
     _set_session_cookies(response, request, token, auth_session.expires_at)
-    return AuthSessionOut(user=_user_out(user), expires_at=auth_session.expires_at)
+    return AuthSessionOut(user=_user_out(user, session), expires_at=auth_session.expires_at)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -322,9 +325,24 @@ def current_session(request: Request, session: Session = Depends(get_session)) -
     ).first()
     if token_row is None or token_row.user_id != user.id or token_row.expires_at <= utcnow():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    return AuthSessionOut(user=_user_out(user), expires_at=token_row.expires_at)
+    return AuthSessionOut(user=_user_out(user, session), expires_at=token_row.expires_at)
 
 
 @router.get("/me", response_model=AuthUserOut)
 def me(request: Request, session: Session = Depends(get_session)) -> AuthUserOut:
-    return _user_out(_session_user(request, session))
+    return _user_out(_session_user(request, session), session)
+
+
+@router.get("/page-permissions")
+def get_page_permissions(request: Request, session: Session = Depends(get_session)) -> PagePermissions:
+    require_admin(request)
+    return user_page_permissions(session)
+
+
+@router.put("/page-permissions")
+def update_page_permissions(
+    body: PagePermissions, request: Request, session: Session = Depends(get_session)
+) -> PagePermissions:
+    require_admin(request)
+    save_page_permissions(session, body)
+    return body

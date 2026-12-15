@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -23,6 +24,7 @@ import TaskDraftViewerCard from '../components/task/TaskDraftViewerCard.vue'
 import TaskSidebarPanel from '../components/task/TaskSidebarPanel.vue'
 import TaskActionDialogs from '../components/task/TaskActionDialogs.vue'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const projects = useProjectStore()
@@ -668,7 +670,7 @@ onUnmounted(() => {
               <div class="req-head-left">
                 <span>需求</span>
                 <el-button
-                  v-if="task?.requirement_id"
+                  v-if="task?.requirement_id && auth.canAccessPage('requirements')"
                   link
                   type="primary"
                   size="small"
@@ -685,7 +687,7 @@ onUnmounted(() => {
                   {{ requirementTypeLabel(task.requirement_type) }}
                 </el-tag>
                 <el-button
-                  v-if="task?.version_id"
+                  v-if="task?.version_id && auth.canAccessPage('versions')"
                   link
                   type="primary"
                   size="small"
@@ -696,7 +698,7 @@ onUnmounted(() => {
               </div>
               <div class="req-head-right">
                 <el-button
-                  v-if="task?.status === 'finalized' && task?.requirement_id"
+                  v-if="task?.status === 'finalized' && task?.requirement_id && auth.canAccessPage('cases')"
                   link
                   type="primary"
                   size="small"

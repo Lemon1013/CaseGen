@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -25,6 +26,7 @@ import {
 import { requirementTypeLabel, requirementTypeTagType } from '../utils/caseDictionaries'
 import { formatDateTime as formatTime } from '../utils/datetime'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -254,8 +256,8 @@ async function load() {
         created_to: createdTo,
         sort: sortOrder.value,
       }),
-      listRequirements({ include_archived: true }),
-      listVersions({ include_archived: true }).catch(() => [] as VersionItem[]),
+      auth.canAccessPage('requirements') ? listRequirements({ include_archived: true }) : [],
+      auth.canAccessPage('versions') ? listVersions({ include_archived: true }).catch(() => [] as VersionItem[]) : [],
       listCaseSubmitters().catch(() => [] as TestCaseSubmitter[]),
     ])
     cases.value = caseRows
@@ -458,6 +460,7 @@ watch(viewMode, () => {
           @clear="load"
         />
         <el-select
+          v-if="auth.canAccessPage('requirements')"
           :model-value="filterRequirementId"
           clearable
           filterable
@@ -633,7 +636,7 @@ watch(viewMode, () => {
                 {{ requirementTypeLabel(requirementById(requirementId)?.requirement_type) }}
               </el-tag>
               <el-tag
-                v-if="requirementById(requirementId)?.version_id"
+                v-if="auth.canAccessPage('versions') && requirementById(requirementId)?.version_id"
                 size="small"
                 effect="plain"
                 class="version-group-tag"
@@ -694,9 +697,10 @@ watch(viewMode, () => {
           </el-descriptions-item>
           <el-descriptions-item label="提交用户">{{ formatSubmitter(detailCase) }}</el-descriptions-item>
           <el-descriptions-item label="来源">
-            <router-link v-if="detailCase.source_task_id" :to="`/tasks/${detailCase.source_task_id}`">
+            <router-link v-if="detailCase.source_task_id && auth.canAccessPage('tasks')" :to="`/tasks/${detailCase.source_task_id}`">
               任务 #{{ detailCase.source_task_id }} · 草稿 v{{ detailCase.source_draft_version || '-' }}
             </router-link>
+            <span v-else-if="detailCase.source_task_id">任务 #{{ detailCase.source_task_id }}</span>
             <span v-else>直接入库 / 手工创建</span>
           </el-descriptions-item>
           <el-descriptions-item label="入库时间">{{ formatTime(detailCase.created_at) }}</el-descriptions-item>

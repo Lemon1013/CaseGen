@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { pageId } from '../navigation'
 import MainLayout from '../layouts/MainLayout.vue'
 import { useAuthStore } from '../authStore'
 
@@ -187,6 +188,12 @@ const router = createRouter({
           meta: { title: 'DSH 配置', description: '配置本地 DSH 服务连接、鉴权与 Agent 对话参数', adminOnly: true, skipProjectGate: true },
         },
         {
+          path: 'page-permissions',
+          name: 'page-permissions',
+          component: () => import('../views/PagePermissionsView.vue'),
+          meta: { title: '页面权限', description: '统一设置普通用户可以访问的页面', adminOnly: true, skipProjectGate: true },
+        },
+        {
           path: 'users',
           name: 'users',
           component: () => import('../views/UsersView.vue'),
@@ -202,7 +209,7 @@ const router = createRouter({
   ],
 })
 
-router.beforeEach(async (to) => {
+router.beforeEach(async (to, from) => {
   const auth = useAuthStore()
   await auth.restoreSession()
 
@@ -216,14 +223,19 @@ router.beforeEach(async (to) => {
     return { name: 'setup', query: to.fullPath === '/' ? undefined : { redirect: to.fullPath } }
   }
   if (to.name === 'setup') return { name: 'login' }
+  if (from.meta.requiresAuth && to.meta.requiresAuth && to.path !== from.path) {
+    await auth.refreshPermissions()
+  }
   if (to.meta.requiresAuth && !auth.isAuthenticated) {
     return { name: 'login', query: to.fullPath === '/' ? undefined : { redirect: to.fullPath } }
   }
-  if (to.meta.adminOnly && !auth.isAdmin) {
-    return { name: 'tasks' }
+  if (to.meta.requiresAuth && !auth.isAdmin && to.name !== 'account-security'
+      && (to.meta.adminOnly || !auth.canAccessPage(pageId(to.path)))) {
+    const { project_id, space_id } = to.query
+    return { path: auth.landingPath, query: { project_id, space_id }, replace: true }
   }
   if ((to.name === 'login' || to.name === 'setup' || to.name === 'register') && auth.isAuthenticated) {
-    return { name: 'tasks' }
+    return { path: auth.landingPath }
   }
   return true
 })

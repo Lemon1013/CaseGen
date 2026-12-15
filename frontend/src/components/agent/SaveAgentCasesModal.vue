@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../../authStore'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { listRequirements, type RequirementItem } from '../../api/requirements'
@@ -23,6 +24,7 @@ import {
   type RequirementType,
 } from '../../utils/caseDictionaries'
 
+const auth = useAuthStore()
 const props = defineProps<{
   modelValue: boolean
   projectId: number | null
@@ -151,8 +153,8 @@ async function fetchProjectRequirements(targetProjectId: number) {
   requirementsLoading.value = true
   try {
     const [rows, verRows] = await Promise.all([
-      listRequirements(targetProjectId),
-      listVersions({ project_id: targetProjectId, include_archived: false }).catch(() => [] as VersionItem[]),
+      auth.canAccessPage('requirements') ? listRequirements(targetProjectId) : [],
+      auth.canAccessPage('versions') ? listVersions({ project_id: targetProjectId, include_archived: false }).catch(() => [] as VersionItem[]) : [],
     ])
     if (!mounted.value || !props.modelValue || snapshotProjectId.value !== props.projectId) return
     requirements.value = rows

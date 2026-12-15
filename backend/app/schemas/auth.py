@@ -1,7 +1,24 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+UserPage = Literal["req-monitor", "versions", "requirements", "agent", "tasks", "cases", "prompts"]
+USER_PAGES = get_args(UserPage)
+
+
+class PagePermissions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: list[UserPage]
+
+    @field_validator("enabled")
+    @classmethod
+    def unique_pages(cls, pages: list[UserPage]) -> list[UserPage]:
+        if len(pages) != len(set(pages)):
+            raise ValueError("页面不能重复")
+        return pages
 
 
 class AuthUserOut(BaseModel):
@@ -11,6 +28,7 @@ class AuthUserOut(BaseModel):
     username: str
     display_name: str
     role: str
+    page_permissions: list[UserPage] | None = None
 
 
 class BootstrapOut(BaseModel):

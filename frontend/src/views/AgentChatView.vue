@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ChatDotRound, Delete, InfoFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import { formatDateTime as formatTime } from '../utils/datetime'
+import { useAuthStore } from '../authStore'
 import { useProjectStore } from '../projectStore'
 import { useAgentChatStore } from '../stores/agentChatStore'
 import ChatPanel from '../components/agent/ChatPanel.vue'
@@ -21,6 +22,7 @@ import type { AgentConversationItem, AgentSaveCasesResult } from '../api/agent'
  * 就继续 2s 轮询兜底，不打断后台 agent）。刷新恢复靠 ?conversation= 查询参数 + SSE 首帧 snapshot。
  */
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const projects = useProjectStore()
@@ -669,7 +671,7 @@ onUnmounted(() => {
               {{ key }}
             </el-tag>
           </div>
-          <el-button size="small" type="primary" plain @click="openCasesManagement(lastSavedCases.requirement_id)">
+          <el-button v-if="auth.canAccessPage('cases')" size="small" type="primary" plain @click="openCasesManagement(lastSavedCases.requirement_id)">
             前往用例管理查看
           </el-button>
         </div>

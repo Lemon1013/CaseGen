@@ -2,28 +2,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import {
-  Collection,
-  Cpu,
-  ChatDotRound,
-  Check,
-  Document,
-  EditPen,
-  DataAnalysis,
-  Connection,
-  Flag,
-  ArrowDown,
-  ArrowRight,
-  UserFilled,
-  SwitchButton,
-  Tickets,
-  Monitor,
-  SetUp,
-  Upload,
-  Grid,
-  Expand,
-  Fold,
-} from '@element-plus/icons-vue'
+import { ArrowDown, Check, Expand, Fold, SwitchButton, UserFilled } from '@element-plus/icons-vue'
+import { navigation, pageId } from '../navigation'
+import SidebarGroup from './SidebarGroup.vue'
 import { listModels, MODELS_UPDATED_EVENT, notifyModelsUpdated, updateModel, type ModelConfig } from '../api/models'
 import { setProjectInvalidHandler } from '../api/client'
 import { useAuthStore } from '../authStore'
@@ -46,45 +27,9 @@ const projectQuery = computed(() => {
   return { project_id: String(project.id), ...(spaceId ? { space_id: String(spaceId) } : {}) }
 })
 
-interface NavItem {
-  path: string
-  label: string
-  icon: typeof Tickets
-  adminOnly?: boolean
-}
-
-const useCaseItems: NavItem[] = [
-  { path: '/req-monitor', label: '需求监控', icon: Monitor },
-  { path: '/versions', label: '版本交付', icon: Flag },
-  { path: '/requirements', label: '需求管理', icon: Document },
-  { path: '/agent', label: 'Agent 对话', icon: ChatDotRound },
-  { path: '/tasks', label: '场景生成', icon: Tickets },
-  { path: '/cases', label: '场景管理', icon: Collection },
-]
-
-const platformItems = [
-  { path: '/data-pools', label: '数据池', icon: DataAnalysis, adminOnly: true },
-  { path: '/platform-management', label: '平台管理', icon: Connection, adminOnly: true },
-  { path: '/platform-case-generate', label: '生成平台用例', icon: SetUp, adminOnly: true },
-  { path: '/platform-cases', label: '平台用例管理', icon: Collection, adminOnly: true },
-  { path: '/platform-upload', label: '上传至测试平台', icon: Upload, adminOnly: true },
-]
-
-const systemItems = [
-  { path: '/spaces', label: '项目管理', icon: Grid, adminOnly: true },
-  { path: '/agent-configs', label: 'Agent 配置', icon: SetUp, adminOnly: true },
-  { path: '/prompts', label: '提示词管理', icon: EditPen },
-  { path: '/models', label: '模型配置', icon: Cpu, adminOnly: true },
-  { path: '/dsh-settings', label: 'DSH 配置', icon: Connection, adminOnly: true },
-  { path: '/users', label: '用户管理', icon: UserFilled, adminOnly: true },
-  { path: '/dashboard', label: '数据看板', icon: DataAnalysis, adminOnly: true },
-]
-
-const platformPaths = [...platformItems.map((item) => item.path), '/platform-adapters']
-const activePlatformPaths = computed(() => (showPlatformGroup.value ? platformPaths : []))
-
-const platformExpanded = ref(false)
-
+const visibleGroups = computed(() => navigation
+  .map(group => ({ ...group, pages: group.pages.filter(page => auth.canAccessPage(page.id)) }))
+  .filter(group => group.pages.length > 0))
 const navCollapsed = ref(localStorage.getItem('casegen:nav-collapsed') === '1')
 
 function toggleNav() {
@@ -102,28 +47,7 @@ function onUserCommand(command: unknown) {
   }
 }
 
-function visible<T extends { path: string; adminOnly?: boolean }>(items: T[]): T[] {
-  return auth.isAdmin ? items : items.filter((item) => !item.adminOnly)
-}
-
-const visibleUseCaseItems = computed(() => visible(useCaseItems))
-const visiblePlatformItems = computed(() => visible(platformItems))
-const visibleSystemItems = computed(() => visible(systemItems))
-const showPlatformGroup = computed(() => visiblePlatformItems.value.length > 0)
-
-const allMenuItems = computed(() => [
-  ...visibleUseCaseItems.value,
-  ...visiblePlatformItems.value,
-  ...visibleSystemItems.value,
-])
-
-const pageTitle = computed(() => {
-  const meta = route.meta || {}
-  if (typeof meta.title === 'string' && meta.title) return meta.title
-  if (route.name === 'task-detail') return '任务详情'
-  const hit = allMenuItems.value.find((m) => m.path === route.path)
-  return hit?.label || 'CaseGen'
-})
+const pageTitle = computed(() => route.meta.title || 'CaseGen')
 
 const pageDescription = computed(() => {
   const meta = route.meta || {}
@@ -131,35 +55,6 @@ const pageDescription = computed(() => {
   if (route.name === 'task-detail') return '查看生成草稿、评审结果与执行时间线'
   return ''
 })
-
-function isActive(path: string): boolean {
-  if (path === '/') return route.path === '/'
-  return route.path === path || route.path.startsWith(path + '/')
-}
-
-const isPlatformActive = computed(() => activePlatformPaths.value.some((path) => isActive(path)))
-
-function togglePlatform() {
-  platformExpanded.value = !platformExpanded.value
-}
-
-function onPlatformGroupClick() {
-  if (navCollapsed.value) {
-    navCollapsed.value = false
-    localStorage.setItem('casegen:nav-collapsed', '0')
-    platformExpanded.value = true
-    return
-  }
-  togglePlatform()
-}
-
-watch(
-  () => route.path,
-  (path) => {
-    if (platformPaths.some((platformPath) => path === platformPath || path.startsWith(platformPath + '/'))) platformExpanded.value = true
-  },
-  { immediate: true },
-)
 
 let modelLoadSeq = 0
 
@@ -226,18 +121,19 @@ function onProjectSelectVisible(visible: boolean) {
   if (visible) void refreshProjects()
 }
 
-function onWindowFocus() {
-  if (document.visibilityState === 'visible') void refreshProjects()
-}
-
-function onVisibilityChange() {
-  if (document.visibilityState === 'visible') void refreshProjects()
+async function onWindowFocus() {
+  if (document.visibilityState !== 'visible') return
+  void refreshProjects()
+  await auth.refreshPermissions()
+  if (auth.isAuthenticated && route.name !== 'account-security' && !auth.canAccessPage(pageId(route.path))) {
+    await router.replace({ path: auth.landingPath, query: projectQuery.value })
+  }
 }
 
 onMounted(async () => {
   window.addEventListener('focus', onWindowFocus)
   window.addEventListener(MODELS_UPDATED_EVENT, onModelsUpdated)
-  document.addEventListener('visibilitychange', onVisibilityChange)
+  document.addEventListener('visibilitychange', onWindowFocus)
   setProjectInvalidHandler(() => refreshProjects(true))
   modelTimer = window.setInterval(() => {
     if (document.visibilityState === 'visible') {
@@ -256,7 +152,7 @@ onUnmounted(() => {
   }
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener(MODELS_UPDATED_EVENT, onModelsUpdated)
-  document.removeEventListener('visibilitychange', onVisibilityChange)
+  document.removeEventListener('visibilitychange', onWindowFocus)
   setProjectInvalidHandler(null)
 })
 
@@ -275,53 +171,17 @@ watch(
         <BrandMark class="logo-mark" :size="36" title="CaseGen 用例叠层" />
         <div class="logo-text">
           <div class="logo-title">CaseGen</div>
-          <div class="logo-sub">SPEC ENGINE // 规范工程平台</div>
+          <div class="logo-sub">规范工程平台</div>
         </div>
       </div>
 
-      <nav class="nav">
-        <section class="nav-group">
-          <div class="nav-group-title">场景设计</div>
-          <router-link
-            v-for="item in visibleUseCaseItems"
-            :key="item.path"
-            :to="{ path: item.path, query: projectQuery }"
-            class="nav-item"
-            :class="{ active: isActive(item.path) }"
-            :title="item.label"
-          >
-            <el-icon class="nav-icon" :size="18">
-              <component :is="item.icon" />
-            </el-icon>
-            <span>{{ item.label }}</span>
-          </router-link>
-        </section>
-
-        <section v-if="showPlatformGroup" class="nav-group wiki-group">
-          <button type="button" class="nav-group-toggle" :class="{ active: isPlatformActive }" :aria-expanded="platformExpanded" aria-controls="platform-submenu" title="平台适配" @click="onPlatformGroupClick">
-            <el-icon class="nav-icon" :size="18"><Connection /></el-icon><span>平台适配</span><el-icon class="nav-chevron" :size="14"><ArrowDown v-if="platformExpanded"/><ArrowRight v-else/></el-icon>
-          </button>
-          <div v-show="platformExpanded" id="platform-submenu" class="nav-submenu">
-            <router-link v-for="item in visiblePlatformItems" :key="item.path" :to="{ path: item.path, query: projectQuery }" class="nav-item nav-subitem" :class="{active:isActive(item.path)}"><el-icon class="nav-icon" :size="17"><component :is="item.icon"/></el-icon><span>{{item.label}}</span></router-link>
-          </div>
-        </section>
-
-        <section class="nav-group">
-          <div class="nav-group-title">系统配置</div>
-          <router-link
-            v-for="item in visibleSystemItems"
-            :key="item.path"
-            :to="{ path: item.path, query: projectQuery }"
-            class="nav-item"
-            :class="{ active: isActive(item.path) }"
-            :title="item.label"
-          >
-            <el-icon class="nav-icon" :size="18">
-              <component :is="item.icon" />
-            </el-icon>
-            <span>{{ item.label }}</span>
-          </router-link>
-        </section>
+      <nav class="nav" aria-label="主导航">
+        <SidebarGroup
+          v-for="group in visibleGroups" :key="group.id"
+          :group="group" :collapsed="navCollapsed" :project-query="projectQuery"
+          @expand-sidebar="toggleNav"
+        />
+        <p v-if="!visibleGroups.length && !navCollapsed" class="nav-empty">暂无可访问的页面，请联系管理员。</p>
       </nav>
 
       <button
@@ -334,11 +194,6 @@ watch(
         <el-icon :size="18"><Expand v-if="navCollapsed" /><Fold v-else /></el-icon>
         <span v-if="!navCollapsed">收起导航</span>
       </button>
-
-      <div class="sidebar-footer">
-        <div class="footer-label">Quality First</div>
-        <div class="footer-hint">需求 → 检索 → 生成 → 评审</div>
-      </div>
     </el-aside>
 
     <!-- direction=vertical: topbar above content (default horizontal left the title column empty) -->
@@ -447,7 +302,7 @@ watch(
   flex-direction: column;
   border-right: 1px solid #18181b;
   overflow: hidden;
-  transition: width 0.18s ease;
+  transition: width 180ms ease;
 }
 
 .logo {
@@ -488,155 +343,11 @@ watch(
   overflow-x: hidden;
 }
 
-.nav-item span,
-.nav-group-toggle span,
-.nav-group-title {
-  white-space: nowrap;
-}
-
-.nav-group {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.nav-group + .nav-group {
-  margin-top: 10px;
-}
-
-.nav-group-title {
-  padding: 0 12px 3px;
-  color: #71717a;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
-.nav-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 6px;
+.nav-empty {
+  padding: 8px 13px;
   color: #a1a1aa;
-  text-decoration: none;
-  font-size: 14px;
-  font-weight: 500;
-  transition: background 0.15s ease, color 0.15s ease;
-  position: relative;
-}
-
-.nav-group-toggle {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 10px 12px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #a1a1aa;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-  position: relative;
-}
-
-.nav-group-toggle:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #ffffff;
-}
-
-.nav-group-toggle.active {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.nav-group-toggle.active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: #10b981;
-}
-
-.nav-chevron {
-  margin-left: auto;
-  opacity: 0.78;
-}
-
-.nav-submenu {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 1px 0 0 18px;
-  padding-left: 8px;
-  border-left: 1px solid #18181b;
-}
-
-.nav-subitem {
-  padding: 9px 10px;
-  font-size: 13px;
-}
-
-.nav-item:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #ffffff;
-}
-
-.nav-item.active {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.nav-item.active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: #10b981;
-}
-
-.nav-icon {
-  opacity: 0.9;
-}
-
-.nav-item:focus-visible,
-.nav-group-toggle:focus-visible {
-  outline: 2px solid #10b981;
-  outline-offset: 2px;
-}
-
-.sidebar-footer {
-  flex: 0 0 auto;
-  height: 68px;
-  box-sizing: border-box;
-  overflow: hidden;
-  padding: 16px 18px 20px;
-  border-top: 1px solid #18181b;
-}
-
-.footer-label {
   font-size: 12px;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.78);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.footer-hint {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--cg-text-on-dark-muted);
+  line-height: 1.7;
 }
 
 .body {
@@ -652,6 +363,10 @@ watch(
   width: 68px !important;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .sidebar { transition: none; }
+}
+
 .body--nav-collapsed {
   margin-left: 68px;
 }
@@ -661,32 +376,12 @@ watch(
   justify-content: center;
 }
 
-.sidebar--collapsed .logo-text,
-.sidebar--collapsed .nav-group-title,
-.sidebar--collapsed .nav-item span,
-.sidebar--collapsed .nav-group-toggle span,
-.sidebar--collapsed .nav-chevron,
-.sidebar--collapsed .nav-submenu,
-.sidebar--collapsed .sidebar-collapse span {
+.sidebar--collapsed .logo-text {
   display: none;
-}
-
-.sidebar--collapsed .sidebar-footer {
-  visibility: hidden;
-  padding-left: 0;
-  padding-right: 0;
 }
 
 .sidebar--collapsed .nav {
   padding: 14px 8px;
-}
-
-.sidebar--collapsed .nav-item,
-.sidebar--collapsed .nav-group-toggle {
-  justify-content: center;
-  padding-left: 0;
-  padding-right: 0;
-  gap: 0;
 }
 
 .sidebar-collapse {
@@ -743,8 +438,7 @@ watch(
   width: 100%;
   min-height: 64px;
   padding: 12px 28px;
-  background: rgba(255, 255, 255, 0.82);
-  backdrop-filter: blur(10px);
+  background: var(--cg-surface);
   border-bottom: 1px solid var(--cg-border);
   position: sticky;
   top: 0;

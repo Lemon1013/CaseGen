@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -16,6 +17,7 @@ import {
   type RequirementType,
 } from '../utils/caseDictionaries'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const projects = useProjectStore()
@@ -387,9 +389,9 @@ async function loadOptions() {
   try {
     const [modelsRows, promptRows, reqRows, verRows] = await Promise.all([
       listModels(),
-      listPrompts('generate'),
-      listRequirements().catch(() => [] as RequirementItem[]),
-      listVersions({ include_archived: false }).catch(() => [] as VersionItem[]),
+      auth.canAccessPage('prompts') ? listPrompts('generate') : [],
+      auth.canAccessPage('requirements') ? listRequirements().catch(() => [] as RequirementItem[]) : [],
+      auth.canAccessPage('versions') ? listVersions({ include_archived: false }).catch(() => [] as VersionItem[]) : [],
       projects.refresh().catch(() => undefined),
     ])
     models.value = modelsRows
@@ -625,7 +627,7 @@ onUnmounted(() => {
     <div class="workbench-grid">
       <el-card shadow="never" class="block requirement-card"><template #header>需求输入与优化</template>
         <el-form class="requirement-form" label-position="top" @submit.prevent>
-          <el-form-item label="已有需求">
+          <el-form-item v-if="auth.canAccessPage('requirements')" label="已有需求">
             <div class="requirement-field">
               <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选（可按需求单号或标题搜索）" @change="selectRequirement">
                 <el-option
@@ -686,7 +688,7 @@ onUnmounted(() => {
                 </el-radio-button>
               </el-radio-group>
             </el-form-item>
-            <el-form-item label="所属版本（可选）">
+            <el-form-item v-if="auth.canAccessPage('versions')" label="所属版本（可选）">
               <el-select v-model="form.version_id" clearable filterable placeholder="可选：绑定交付版本" style="width: 100%">
                 <el-option
                   v-for="ver in versions"
@@ -816,7 +818,7 @@ onUnmounted(() => {
         </el-form-item>
         <div class="strategy-model-fields">
         <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
-        <el-form-item label="生成 Prompt">
+        <el-form-item v-if="auth.canAccessPage('prompts')" label="生成 Prompt">
           <div class="prompt-select-wrap">
             <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%" @change="onPromptTemplateChange">
               <el-option-group

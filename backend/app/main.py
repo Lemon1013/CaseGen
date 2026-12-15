@@ -34,6 +34,7 @@ from app.config import ensure_data_dirs
 from app.db import get_engine, init_db
 from app.services.auth import get_user_for_token
 from app.services.dsh_settings import apply_dsh_settings
+from app.services.page_permissions import allows_page_request
 from app.services.permissions import AuthIdentity, ROLE_USER, current_user, is_admin, snapshot_user
 from app.services.prompts_seed import seed_default_prompts
 from app.services.req_monitor.pipeline import recover_monitor_deliveries
@@ -229,6 +230,8 @@ def create_app() -> FastAPI:
                         if identity is None:
                             return JSONResponse({"detail": "Not authenticated"}, status_code=401)
                         request.state.user = identity
+                        if not is_admin(request) and not allows_page_request(mw_session, path):
+                            return JSONResponse({"detail": "没有此页面的访问权限"}, status_code=403)
 
                     precheck_error = _check_origin_and_project_param(
                         skip_origin_check=(

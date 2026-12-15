@@ -228,6 +228,7 @@ function goCitation(docId?: number | null, sectionLineageId?: string | null) {
 }
 
 function goTask(taskId: number) {
+  if (!auth.canAccessPage('tasks')) return
   emit('update:modelValue', false)
   void router.push({
     path: `/tasks/${taskId}`,
@@ -337,9 +338,9 @@ defineExpose({ reload: load })
         <div class="drawer-head-actions">
           <el-button size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
           <el-button v-if="req" size="small" :icon="Edit" @click="emit('edit', req)">编辑需求</el-button>
-          <el-button v-if="req" size="small" :icon="Tickets" @click="goCases">查看用例库</el-button>
+          <el-button v-if="auth.canAccessPage('cases') && req" size="small" :icon="Tickets" @click="goCases">查看用例库</el-button>
           <el-button
-            v-if="req"
+            v-if="auth.canAccessPage('tasks') && req"
             size="small"
             type="primary"
             :icon="Promotion"
@@ -371,6 +372,7 @@ defineExpose({ reload: load })
               v-if="req.version_id"
               type="button"
               class="version-pill font-mono"
+              :disabled="!auth.canAccessPage('versions')"
               @click="goVersion(req.version_id)"
             >
               {{ req.version_name || `版本 #${req.version_id}` }}
@@ -447,7 +449,7 @@ defineExpose({ reload: load })
               <div style="display: flex; align-items: center; gap: 8px">
                 <span v-if="req.source_filename" class="meta-muted">来源文件：{{ req.source_filename }}</span>
                 <el-button
-                  v-if="monitorLinkIds"
+                  v-if="auth.canAccessPage('req-monitor') && monitorLinkIds"
                   size="small"
                   type="primary"
                   plain
@@ -498,7 +500,7 @@ defineExpose({ reload: load })
               size="small"
               type="primary"
               plain
-              :disabled="!req.version_id"
+              :disabled="!req.version_id || !auth.canAccessPage('versions')"
               @click="goCitation(cite.doc_id, cite.section_lineage_id)"
             >
               {{ cite.doc }} &gt; {{ cite.heading_path }}
@@ -572,7 +574,7 @@ defineExpose({ reload: load })
                       <span>{{ item.doc }} &gt; {{ item.heading_path }}</span>
                     </div>
                     <el-button
-                      v-if="req.version_id && (item.doc_id || item.section_lineage_id)"
+                      v-if="auth.canAccessPage('versions') && req.version_id && (item.doc_id || item.section_lineage_id)"
                       link
                       type="primary"
                       size="small"
@@ -699,7 +701,7 @@ defineExpose({ reload: load })
               </el-table-column>
               <el-table-column label="操作" width="80" fixed="right">
                 <template #default="{ row }">
-                  <el-button link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
+                  <el-button v-if="auth.canAccessPage('tasks')" link type="primary" size="small" @click.stop="goTask(row.id)">详情</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -711,7 +713,7 @@ defineExpose({ reload: load })
                 有效 {{ summary.active_case_count }} 条 · 归档 {{ summary.archived_case_count }} 条
               </span>
               <div class="tab-toolbar-actions">
-                <el-button
+                <el-button v-if="auth.canAccessPage('cases')"
                   size="small"
                   :icon="Download"
                   :loading="exporting"
@@ -720,7 +722,7 @@ defineExpose({ reload: load })
                 >
                   导出 Markdown
                 </el-button>
-                <el-button size="small" type="primary" plain @click="goCases">前往用例库</el-button>
+                <el-button v-if="auth.canAccessPage('cases')" size="small" type="primary" plain @click="goCases">前往用例库</el-button>
               </div>
             </div>
             <el-table
@@ -859,6 +861,7 @@ defineExpose({ reload: load })
                     v-if="row.version_id"
                     type="button"
                     class="version-pill font-mono"
+                    :disabled="!auth.canAccessPage('versions')"
                     @click="goVersion(row.version_id)"
                   >
                     {{ row.version_name || `版本 #${row.version_id}` }}

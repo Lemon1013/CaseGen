@@ -140,8 +140,8 @@ async function loadAll() {
   try {
     const [wf, ov, dels] = await Promise.all([
       getVersionWorkflow(versionId.value),
-      getVersionMonitorOverview(versionId.value).catch(() => null),
-      listMonitorDeliveries().catch(() => []),
+      auth.canAccessPage('req-monitor') ? getVersionMonitorOverview(versionId.value).catch(() => null) : null,
+      auth.canAccessPage('req-monitor') ? listMonitorDeliveries().catch(() => []) : [],
     ])
     versionWorkflow.value = wf
     overview.value = ov
@@ -554,6 +554,7 @@ async function handleResendImNotify() {
                 link
                 type="primary"
                 :disabled="row.status === 'archived'"
+                v-if="auth.canAccessPage('tasks') && auth.canAccessPage('requirements')"
                 @click="goReqGenerate(row.id)"
               >
                 去生成用例

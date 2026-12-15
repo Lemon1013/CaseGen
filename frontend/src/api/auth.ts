@@ -5,6 +5,7 @@ export interface AuthUser {
   username: string
   display_name: string
   role: 'admin' | 'user'
+  page_permissions: string[] | null
 }
 
 export interface BootstrapResponse {
@@ -82,4 +83,15 @@ export function logout() {
 
 export function getSession() {
   return api<AuthSession>('/api/auth/session')
+}
+
+export function getPagePermissions() {
+  return api<{ enabled: string[] }>('/api/auth/page-permissions')
+}
+
+export function savePagePermissions(enabled: string[]) {
+  return api<{ enabled: string[] }>('/api/auth/page-permissions', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  })
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../authStore'
 import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -29,6 +30,7 @@ import {
 } from '../utils/caseDictionaries'
 import { formatDateTime as formatTime } from '../utils/datetime'
 
+const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -76,6 +78,7 @@ function parsePositiveIntQuery(name: string): number | null {
 }
 
 async function loadVersions() {
+  if (!auth.canAccessPage('versions')) return
   try {
     versions.value = await listVersions({ include_archived: true })
   } catch {
@@ -369,6 +372,7 @@ onMounted(loadAll)
             v-if="row.version_id"
             type="button"
             class="version-pill font-mono"
+            :disabled="!auth.canAccessPage('versions')"
             @click.stop="goVersion(row.version_id)"
           >
             {{ row.version_name || `版本 #${row.version_id}` }}
@@ -434,6 +438,7 @@ onMounted(loadAll)
             type="primary"
             :disabled="row.status === 'archived'"
             :title="row.status === 'archived' ? '已归档需求请先恢复后再生成用例' : ''"
+            v-if="auth.canAccessPage('tasks')"
             @click.stop="goGenerate(row)"
           >
             去生成用例
