@@ -50,6 +50,9 @@ const GLOBAL_API_PREFIXES = [
   '/api/prompts',
   '/api/dashboard',
   '/api/knowledge-providers',
+  '/api/im-channels',
+  '/api/agent-configs',
+  '/api/dshhub',
 ]
 
 const GLOBAL_API_EXACT_PATHS = new Set(['/api/projects'])

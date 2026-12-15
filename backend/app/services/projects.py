@@ -5,6 +5,7 @@ from app import config
 from app.models.entities import (
     AgentConversation,
     DataPool,
+    DeliveryVersion,
     GenerationTask,
     ManagedPlatformCase,
     PlatformProfile,
@@ -79,6 +80,16 @@ def validate_request_project_scope(
 
     import re
 
+    version_match = re.fullmatch(r"/api/versions/(\d+)(?:/.*)?", path)
+    if version_match:
+        version = session.get(DeliveryVersion, int(version_match.group(1)))
+        if version is None or version.project_id != project_id:
+            raise ValueError("Version not found in project")
+    req_match = re.fullmatch(r"/api/requirements/(\d+)(?:/.*)?", path)
+    if req_match:
+        req = session.get(Requirement, int(req_match.group(1)))
+        if req is None or req.project_id != project_id:
+            raise ValueError("Requirement not found in project")
     task_match = re.fullmatch(r"/api/tasks/(\d+)(?:/.*)?", path)
     if task_match:
         task = session.get(GenerationTask, int(task_match.group(1)))
@@ -100,11 +111,25 @@ def validate_request_project_scope(
         conversation = session.get(AgentConversation, agent_match.group(1))
         if conversation is None or str(conversation.project_id) != str(project_id):
             raise ValueError("Agent conversation not found in project")
+    mon_delivery_match = re.fullmatch(r"/api/req-monitor/deliveries/(\d+)(?:/.*)?", path)
+    if mon_delivery_match:
+        from app.models.req_monitor import MonitorDelivery
+
+        delivery = session.get(MonitorDelivery, int(mon_delivery_match.group(1)))
+        if delivery is None or delivery.project_id != project_id:
+            raise ValueError("Monitor delivery not found in project")
+    mon_ver_match = re.fullmatch(r"/api/req-monitor/versions/(\d+)(?:/.*)?", path)
+    if mon_ver_match:
+        ver = session.get(DeliveryVersion, int(mon_ver_match.group(1)))
+        if ver is None or ver.project_id != project_id:
+            raise ValueError("Version not found in project")
 
 
 _PROJECT_SCOPED_PREFIXES = (
     "/api/wiki-spaces",
+    "/api/versions",
     "/api/requirements",
+    "/api/req-monitor",
     "/api/tasks",
     "/api/cases",
     "/api/data-pools",
@@ -116,6 +141,8 @@ _PROJECT_SCOPED_PREFIXES = (
 
 
 def is_project_scoped_path(path: str) -> bool:
+    if path == "/api/req-monitor/webhook/artifactory":
+        return False
     if path.startswith("/api/projects/"):
         return True
     return any(path == prefix or path.startswith(prefix + "/") for prefix in _PROJECT_SCOPED_PREFIXES)
@@ -131,7 +158,9 @@ _VISIBILITY_SCOPED_PREFIXES = (
     # (/api/projects) is excluded by is_project_visibility_path below.
     "/api/projects/",
     "/api/wiki-spaces",
+    "/api/versions",
     "/api/requirements",
+    "/api/req-monitor",
     "/api/tasks",
     "/api/cases",
     "/api/data-pools",
@@ -153,7 +182,7 @@ def is_project_visibility_path(path: str) -> bool:
     project cannot be opened directly by id.
     """
 
-    if path == "/api/projects" or path == "/api/projects/":
+    if path == "/api/projects" or path == "/api/projects/" or path == "/api/req-monitor/webhook/artifactory":
         return False
     return any(
         path == prefix or path.startswith(prefix if prefix.endswith("/") else prefix + "/")

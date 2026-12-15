@@ -6,7 +6,8 @@ import { ArrowDown, ArrowRight, Clock, Download, Refresh } from '@element-plus/i
 import CasesTable from '../components/CasesTable.vue'
 import MarkdownView from '../components/MarkdownView.vue'
 import { apiBlob } from '../api/client'
-import { listRequirements } from '../api/requirements'
+import { listRequirements, type RequirementItem } from '../api/requirements'
+import { listVersions, type VersionItem } from '../api/versions'
 import {
   archiveCase,
   casesExportUrl,
@@ -21,20 +22,16 @@ import {
   type TestCaseOperationLog,
   type TestCaseSubmitter,
 } from '../api/cases'
+import { requirementTypeLabel, requirementTypeTagType } from '../utils/caseDictionaries'
 import { formatDateTime as formatTime } from '../utils/datetime'
-
-interface RequirementSummary {
-  id: number
-  title: string
-  description: string
-}
 
 const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
 const cases = ref<TestCaseItem[]>([])
-const requirements = ref<RequirementSummary[]>([])
+const requirements = ref<RequirementItem[]>([])
+const versions = ref<VersionItem[]>([])
 const submitters = ref<TestCaseSubmitter[]>([])
 const includeArchived = ref(false)
 const keyword = ref('')
@@ -45,7 +42,6 @@ const sourceTypeFilter = ref<'task' | 'direct' | ''>('')
 const createdDateRange = ref<[string, string] | null>(null)
 const sortOrder = ref<CaseSortOrder>('created_desc')
 const viewMode = ref<'grouped' | 'flat'>('grouped')
-const selectedRequirementId = ref<number | undefined>(undefined)
 const selectedIds = ref<Set<number>>(new Set())
 const collapsedRequirementIds = ref<Set<number>>(new Set())
 const selected = computed(() => cases.value.filter((row) => selectedIds.value.has(row.id)))
@@ -78,8 +74,14 @@ const editorVisible = computed({
   },
 })
 
+const requirementById = (id: number) =>
+  requirements.value.find((row) => row.id === id) ?? null
+
 const requirementTitle = (id: number) =>
-  requirements.value.find((row) => row.id === id)?.title || `需求 #${id}`
+  requirementById(id)?.title || `需求 #${id}`
+
+const versionNameById = (id: number) =>
+  versions.value.find((row) => row.id === id)?.name || `版本 #${id}`
 
 const filterRequirementId = computed<number | undefined>(() => {
   const raw = Array.isArray(route.query.requirement_id)
@@ -89,14 +91,19 @@ const filterRequirementId = computed<number | undefined>(() => {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
 })
 
-const activeRequirementId = computed<number | undefined>(
-  () => selectedRequirementId.value ?? filterRequirementId.value,
-)
+const filterVersionId = computed<number | undefined>(() => {
+  const raw = Array.isArray(route.query.version_id)
+    ? route.query.version_id[0]
+    : route.query.version_id
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+})
 
 const hasActiveFilters = computed(() =>
   Boolean(
     keyword.value.trim()
-    || activeRequirementId.value !== undefined
+    || filterRequirementId.value !== undefined
+    || filterVersionId.value !== undefined
     || statusFilter.value
     || priorityFilter.value
     || submitterFilter.value
@@ -126,26 +133,15 @@ function timestampMs(value: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed
 }
 
-function syncRequirementQuery(nextId: number | undefined) {
-  const query: Record<string, string> = {}
-  for (const [key, value] of Object.entries(route.query)) {
-    if (value === undefined || key === 'requirement_id') continue
-    const normalized = Array.isArray(value) ? String(value[0] ?? '') : String(value)
-    if (normalized) query[key] = normalized
-  }
-  if (nextId !== undefined) query.requirement_id = String(nextId)
+function clearQueryFilter(param: 'requirement_id' | 'version_id') {
+  const query = { ...route.query }
+  delete query[param]
   void router.replace({ query })
 }
 
-function clearRequirementFilter() {
-  selectedRequirementId.value = undefined
-  syncRequirementQuery(undefined)
-}
-
 function onRequirementFilterChange(val: number | undefined) {
-  selectedRequirementId.value = val || undefined
-  syncRequirementQuery(selectedRequirementId.value)
-  void load()
+  if (!val) return clearQueryFilter('requirement_id')
+  void router.replace({ query: { ...route.query, requirement_id: String(val) } })
 }
 
 function resetFilters() {
@@ -157,9 +153,21 @@ function resetFilters() {
   createdDateRange.value = null
   includeArchived.value = false
   sortOrder.value = 'created_desc'
-  selectedRequirementId.value = undefined
-  syncRequirementQuery(undefined)
-  void load()
+  if (filterRequirementId.value !== undefined || filterVersionId.value !== undefined) {
+    const query = { ...route.query }
+    delete query.requirement_id
+    delete query.version_id
+    void router.replace({ query })
+  } else {
+    void load()
+  }
+}
+
+function goVersion(versionId: number) {
+  const query: Record<string, string> = { version_id: String(versionId) }
+  const pid = Array.isArray(route.query.project_id) ? route.query.project_id[0] : route.query.project_id
+  if (pid) query.project_id = String(pid)
+  void router.push({ path: '/versions', query })
 }
 
 const groupedCases = computed(() => {
@@ -232,9 +240,10 @@ async function load() {
     const createdTo = createdDateRange.value?.[1]
       ? `${createdDateRange.value[1]}T23:59:59.999+08:00`
       : undefined
-    const [caseRows, reqRows, submitterRows] = await Promise.all([
+    const [caseRows, reqRows, verRows, submitterRows] = await Promise.all([
       listCases({
-        requirement_id: activeRequirementId.value,
+        requirement_id: filterRequirementId.value,
+        version_id: filterVersionId.value,
         include_archived: includeArchived.value,
         keyword: keyword.value,
         status: statusFilter.value,
@@ -245,11 +254,13 @@ async function load() {
         created_to: createdTo,
         sort: sortOrder.value,
       }),
-      listRequirements(),
+      listRequirements({ include_archived: true }),
+      listVersions({ include_archived: true }).catch(() => [] as VersionItem[]),
       listCaseSubmitters().catch(() => [] as TestCaseSubmitter[]),
     ])
     cases.value = caseRows
     requirements.value = reqRows
+    versions.value = verRows
     submitters.value = submitterRows
     selectedIds.value = new Set([...selectedIds.value].filter((id) => caseRows.some((item) => item.id === id)))
   } catch (err) {
@@ -400,9 +411,8 @@ function onSelectionChange(groupRows: TestCaseItem[], rows: TestCaseItem[]) {
 }
 
 watch(
-  () => route.query.requirement_id,
+  () => [route.query.requirement_id, route.query.version_id],
   () => {
-    selectedRequirementId.value = filterRequirementId.value
     void load()
   },
   { immediate: true },
@@ -448,7 +458,7 @@ watch(viewMode, () => {
           @clear="load"
         />
         <el-select
-          :model-value="activeRequirementId"
+          :model-value="filterRequirementId"
           clearable
           filterable
           placeholder="所属需求"
@@ -538,6 +548,21 @@ watch(viewMode, () => {
     </el-card>
 
     <el-alert
+      v-if="filterVersionId !== undefined"
+      type="info"
+      show-icon
+      :closable="false"
+      class="requirement-filter-alert"
+    >
+      <template #title>
+        <span>当前仅显示版本「{{ versionNameById(filterVersionId) }}」下的测试场景</span>
+        <el-button size="small" type="primary" link class="clear-filter-btn" @click="clearQueryFilter('version_id')">
+          查看全部版本
+        </el-button>
+      </template>
+    </el-alert>
+
+    <el-alert
       v-if="filterRequirementId !== undefined"
       type="info"
       show-icon
@@ -546,7 +571,7 @@ watch(viewMode, () => {
     >
       <template #title>
         <span>当前仅显示需求「{{ requirementTitle(filterRequirementId) }}」（#{{ filterRequirementId }}）下的测试场景</span>
-        <el-button size="small" type="primary" link class="clear-filter-btn" @click="clearRequirementFilter">
+        <el-button size="small" type="primary" link class="clear-filter-btn" @click="clearQueryFilter('requirement_id')">
           查看全部需求
         </el-button>
       </template>
@@ -599,6 +624,23 @@ watch(viewMode, () => {
                 <ArrowDown v-else />
               </el-icon>
               <strong>{{ requirementTitle(requirementId) }}</strong>
+              <el-tag
+                v-if="requirementById(requirementId)?.requirement_type"
+                :type="requirementTypeTagType(requirementById(requirementId)?.requirement_type)"
+                size="small"
+                effect="light"
+              >
+                {{ requirementTypeLabel(requirementById(requirementId)?.requirement_type) }}
+              </el-tag>
+              <el-tag
+                v-if="requirementById(requirementId)?.version_id"
+                size="small"
+                effect="plain"
+                class="version-group-tag"
+                @click.stop="goVersion(requirementById(requirementId)!.version_id!)"
+              >
+                {{ requirementById(requirementId)?.version_name || `版本 #${requirementById(requirementId)?.version_id}` }}
+              </el-tag>
               <span class="group-count">{{ rows.length }} 个场景</span>
             </button>
             <div class="group-actions">

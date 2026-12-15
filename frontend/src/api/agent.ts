@@ -253,6 +253,8 @@ export interface AgentSaveCasesPayload {
   requirement_id?: number | null
   requirement_title?: string | null
   requirement_description?: string | null
+  version_id?: number | null
+  requirement_type?: 'feature' | 'bugfix'
   conflict_strategy?: CaseConflictStrategy
 }
 

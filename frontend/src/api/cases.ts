@@ -53,6 +53,7 @@ export type CaseSortOrder = 'created_desc' | 'created_asc' | 'updated_desc' | 'c
 
 export function listCases(opts?: {
   requirement_id?: number
+  version_id?: number
   include_archived?: boolean
   keyword?: string
   status?: 'active' | 'archived' | ''
@@ -65,6 +66,7 @@ export function listCases(opts?: {
 }) {
   const query = new URLSearchParams()
   if (opts?.requirement_id != null) query.set('requirement_id', String(opts.requirement_id))
+  if (opts?.version_id != null) query.set('version_id', String(opts.version_id))
   if (opts?.include_archived) query.set('include_archived', 'true')
   if (opts?.keyword?.trim()) query.set('keyword', opts.keyword.trim())
   if (opts?.status) query.set('status', opts.status)
@@ -120,10 +122,11 @@ export function caseExportUrl(id: number) {
   return `/api/cases/${id}/export`
 }
 
-export function casesExportUrl(opts?: { ids?: number[]; requirement_id?: number }) {
+export function casesExportUrl(opts?: { ids?: number[]; requirement_id?: number; version_id?: number }) {
   const query = new URLSearchParams()
   if (opts?.ids?.length) query.set('ids', opts.ids.join(','))
   if (opts?.requirement_id != null) query.set('requirement_id', String(opts.requirement_id))
+  if (opts?.version_id != null) query.set('version_id', String(opts.version_id))
   const suffix = query.toString() ? `?${query.toString()}` : ''
   return `/api/cases/export${suffix}`
 }

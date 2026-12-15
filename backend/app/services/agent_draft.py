@@ -24,6 +24,7 @@ from sqlmodel import Session
 from app.models.entities import (
     AgentConversation,
     AgentMessage,
+    DeliveryVersion,
     Project,
     Requirement,
 )
@@ -324,6 +325,8 @@ def save_message_cases_to_requirement(
     requirement_id: Optional[int] = None,
     requirement_title: Optional[str] = None,
     requirement_description: Optional[str] = None,
+    version_id: Optional[int] = None,
+    requirement_type: Literal["feature", "bugfix"] = "feature",
     conflict_strategy: Literal["error", "overwrite", "skip"] = "error",
     operator: Optional[str] = None,
     operator_user_id: Optional[int] = None,
@@ -366,17 +369,29 @@ def save_message_cases_to_requirement(
         req = session.get(Requirement, int(requirement_id))
         if req is None or req.project_id != project_id:
             raise AgentDraftError("Resource not found in project", code="not_found")
+        if getattr(req, "status", "active") == "archived":
+            raise AgentDraftError(
+                "已归档的需求无法入库用例，请先恢复需求。",
+                code="conflict",
+            )
     elif target_mode == "new_requirement":
         req_title = _one_line(requirement_title or "", 200)
         if not req_title:
             raise AgentDraftError("请输入新需求标题。", code="invalid_target")
+        if version_id is not None:
+            version_row = session.get(DeliveryVersion, int(version_id))
+            if version_row is None or version_row.project_id != project_id:
+                raise AgentDraftError("所选版本不存在或不属于当前项目。", code="invalid_target")
         req_desc = str(requirement_description or "").strip()
         req = Requirement(
             project_id=project_id,
+            version_id=version_id,
             title=req_title,
             description=req_desc,
             focus_tags_json="[]",
             source_filename=None,
+            requirement_type=requirement_type,
+            status="active",
         )
         session.add(req)
         session.flush()

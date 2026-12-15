@@ -10,16 +10,22 @@ from starlette.responses import FileResponse
 
 from app.api.auth import router as auth_router
 from app.api.cases import router as cases_router
+from app.api.im import router as im_router
 from app.api.models_cfg import router as models_router
 from app.api.prompts import router as prompts_router
+from app.api.req_monitor import router as req_monitor_router
 from app.api.requirements import router as requirements_router
+from app.api.service_tokens import router as service_tokens_router
 from app.api.tasks import router as tasks_router
+from app.api.versions import router as versions_router
 from app.api.wiki_spaces import router as wiki_spaces_router
 from app.api.platform_data import router as platform_data_router
 from app.api.projects import router as projects_router
 from app.api.external_wikis import router as external_wikis_router
 from app.api.knowledge_sources import router as knowledge_sources_router
 from app.api.agent_chat import router as agent_chat_router
+from app.api.agent_configs import router as agent_configs_router
+from app.api.dshhub import router as dshhub_router
 from app.api.users import router as users_router
 from app.api.dashboard import router as dashboard_router
 from app.api.dsh_settings import router as dsh_settings_router
@@ -28,8 +34,10 @@ from app.config import ensure_data_dirs
 from app.db import get_engine, init_db
 from app.services.auth import get_user_for_token
 from app.services.dsh_settings import apply_dsh_settings
-from app.services.permissions import current_user, is_admin, snapshot_user
+from app.services.permissions import AuthIdentity, ROLE_USER, current_user, is_admin, snapshot_user
 from app.services.prompts_seed import seed_default_prompts
+from app.services.req_monitor.pipeline import recover_monitor_deliveries
+from app.services.service_tokens import SERVICE_TOKEN_PREFIX, verify_service_token
 from app.services.task_jobs import recover_generation_jobs
 from app.services.projects import (
     is_project_scoped_path,
@@ -69,6 +77,7 @@ def create_app() -> FastAPI:
         seed_default_prompts(session)
         apply_dsh_settings(session)
     recover_generation_jobs()
+    recover_monitor_deliveries()
 
     app = FastAPI(title="CaseGen API", version="0.1.0")
     app.add_middleware(
@@ -89,6 +98,7 @@ def create_app() -> FastAPI:
         "/api/auth/logout",
         "/api/auth/session",
         "/api/auth/me",
+        "/api/req-monitor/webhook/artifactory",
     }
 
     def _same_origin(value: str, request: Request) -> bool:
@@ -118,20 +128,28 @@ def create_app() -> FastAPI:
         path = request.url.path
         if path.startswith("/api"):
             unsafe = request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"}
-            # Stateless double-submit CSRF check: when a client opts into
-            # X-CSRF-Token, reject mismatches before opening any DB session.
+            auth_header = request.headers.get("authorization") or ""
+            bearer_token: str | None = None
+            if auth_header.lower().startswith("bearer "):
+                candidate = auth_header[7:].strip()
+                if candidate.startswith(SERVICE_TOKEN_PREFIX):
+                    bearer_token = candidate
+
+            # Fast-fail double-submit CSRF before opening any DB session.
             csrf_header = request.headers.get("x-csrf-token")
             csrf_cookie = request.cookies.get(config.AUTH_CSRF_COOKIE_NAME)
             if (
                 config.AUTH_ENABLED
                 and unsafe
+                and bearer_token is None
                 and csrf_header is not None
                 and csrf_header != csrf_cookie
             ):
                 return JSONResponse({"detail": "CSRF validation failed"}, status_code=403)
 
             project_raw = request.query_params.get("project_id")
-            need_auth = config.AUTH_ENABLED and path not in public_paths
+            is_im_callback = path.startswith("/api/im/callbacks/")
+            need_auth = config.AUTH_ENABLED and path not in public_paths and not is_im_callback
             has_valid_project_raw = _is_positive_int_str(project_raw)
             need_visibility = (
                 has_valid_project_raw
@@ -144,8 +162,8 @@ def create_app() -> FastAPI:
                 and not path.startswith("/api/projects/")
             )
 
-            def _check_origin_and_project_param() -> JSONResponse | None:
-                if config.AUTH_ENABLED and unsafe:
+            def _check_origin_and_project_param(*, skip_origin_check: bool = False) -> JSONResponse | None:
+                if config.AUTH_ENABLED and unsafe and not skip_origin_check:
                     origin = request.headers.get("origin")
                     referer = request.headers.get("referer")
                     if origin:
@@ -174,9 +192,30 @@ def create_app() -> FastAPI:
             # Use a single short-lived DB Session for all middleware checks
             # (token lookup + snapshot, project visibility, project scope), and
             # close it strictly before awaiting call_next(request).
-            if need_auth or need_visibility or need_scope:
+            if need_auth or need_visibility or need_scope or bearer_token is not None:
                 with Session(get_engine()) as mw_session:
-                    if need_auth:
+                    service_identity = None
+                    if bearer_token is not None:
+                        service_identity = verify_service_token(mw_session, bearer_token)
+                        if service_identity is None:
+                            return JSONResponse(
+                                {"detail": "Invalid or expired service token"}, status_code=401
+                            )
+                        # Service identities have no user account or private Agent sessions.
+                        if "req_monitor" not in service_identity.scopes or not any(
+                            path == prefix or path.startswith(prefix + "/")
+                            for prefix in ("/api/versions", "/api/requirements", "/api/req-monitor")
+                        ):
+                            return JSONResponse({"detail": "Service token scope denied"}, status_code=403)
+                        request.state.service_token = service_identity
+                        request.state.user = AuthIdentity(
+                            id=0,
+                            username=f"service:{service_identity.name}",
+                            display_name=service_identity.name,
+                            role=ROLE_USER,
+                            is_active=True,
+                        )
+                    elif need_auth:
                         user = get_user_for_token(
                             mw_session,
                             request.cookies.get(config.AUTH_COOKIE_NAME),
@@ -191,9 +230,22 @@ def create_app() -> FastAPI:
                             return JSONResponse({"detail": "Not authenticated"}, status_code=401)
                         request.state.user = identity
 
-                    precheck_error = _check_origin_and_project_param()
+                    precheck_error = _check_origin_and_project_param(
+                        skip_origin_check=(
+                            service_identity is not None
+                            or path == "/api/req-monitor/webhook/artifactory"
+                            or is_im_callback
+                        )
+                    )
                     if precheck_error is not None:
                         return precheck_error
+
+                    if service_identity is not None and has_valid_project_raw:
+                        if int(project_raw) != service_identity.project_id:
+                            return JSONResponse(
+                                {"detail": "Service token is not authorized for this project"},
+                                status_code=403,
+                            )
 
                     # Visibility fallback: a project hidden from ordinary users must
                     # be unreachable on project DATA paths such as /api/tasks and
@@ -205,6 +257,10 @@ def create_app() -> FastAPI:
                         need_visibility
                         and current_user(request) is not None
                         and not is_admin(request)
+                        and (
+                            service_identity is None
+                            or service_identity.project_id != int(project_raw)
+                        )
                     ):
                         from app.models.entities import Project
 
@@ -233,7 +289,11 @@ def create_app() -> FastAPI:
                                 {"detail": "Resource not found in project"}, status_code=404
                             )
             else:
-                precheck_error = _check_origin_and_project_param()
+                precheck_error = _check_origin_and_project_param(
+                    skip_origin_check=(
+                        path == "/api/req-monitor/webhook/artifactory" or is_im_callback
+                    )
+                )
                 if precheck_error is not None:
                     return precheck_error
 
@@ -249,9 +309,15 @@ def create_app() -> FastAPI:
     app.include_router(prompts_router)
     app.include_router(requirements_router)
     app.include_router(tasks_router)
+    app.include_router(versions_router)
     app.include_router(wiki_spaces_router)
     app.include_router(platform_data_router)
     app.include_router(projects_router)
+    app.include_router(req_monitor_router)
+    app.include_router(im_router)
+    app.include_router(agent_configs_router)
+    app.include_router(dshhub_router)
+    app.include_router(service_tokens_router)
     app.include_router(external_wikis_router)
     app.include_router(knowledge_sources_router)
     app.include_router(users_router)

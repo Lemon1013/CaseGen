@@ -748,6 +748,8 @@ def save_cases(
             requirement_id=body.requirement_id,
             requirement_title=body.requirement_title,
             requirement_description=body.requirement_description,
+            version_id=body.version_id,
+            requirement_type=body.requirement_type,
             conflict_strategy=body.conflict_strategy,
             operator=operator,
             operator_user_id=operator_user_id,

@@ -108,7 +108,7 @@ def optimize_requirement(
     if not optimized_title or not optimized_description:
         raise LLMError("需求优化结果缺少标题或描述")
     return {
-        "title": optimized_title[:120],
+        "title": optimized_title[:200],
         "description": optimized_description[:20000],
         "questions": [str(item).strip()[:500] for item in questions if str(item).strip()][:30],
         "prompt_type": "requirement_optimize",

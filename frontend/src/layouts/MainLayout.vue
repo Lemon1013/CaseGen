@@ -7,14 +7,17 @@ import {
   Cpu,
   ChatDotRound,
   Check,
+  Document,
   EditPen,
   DataAnalysis,
   Connection,
+  Flag,
   ArrowDown,
   ArrowRight,
   UserFilled,
   SwitchButton,
   Tickets,
+  Monitor,
   SetUp,
   Upload,
   Grid,
@@ -51,6 +54,9 @@ interface NavItem {
 }
 
 const useCaseItems: NavItem[] = [
+  { path: '/req-monitor', label: '需求监控', icon: Monitor },
+  { path: '/versions', label: '版本交付', icon: Flag },
+  { path: '/requirements', label: '需求管理', icon: Document },
   { path: '/agent', label: 'Agent 对话', icon: ChatDotRound },
   { path: '/tasks', label: '场景生成', icon: Tickets },
   { path: '/cases', label: '场景管理', icon: Collection },
@@ -66,6 +72,7 @@ const platformItems = [
 
 const systemItems = [
   { path: '/spaces', label: '项目管理', icon: Grid, adminOnly: true },
+  { path: '/agent-configs', label: 'Agent 配置', icon: SetUp, adminOnly: true },
   { path: '/prompts', label: '提示词管理', icon: EditPen },
   { path: '/models', label: '模型配置', icon: Cpu, adminOnly: true },
   { path: '/dsh-settings', label: 'DSH 配置', icon: Connection, adminOnly: true },

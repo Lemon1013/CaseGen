@@ -158,6 +158,142 @@ export function caseStatusTagType(status?: string | null): CaseStatusTagType {
 
 export type CaseConflictStrategy = 'error' | 'overwrite' | 'skip'
 
+export type VersionStatus = 'planning' | 'in_progress' | 'testing' | 'released' | 'archived'
+export type VersionStatusTagType = 'info' | 'primary' | 'warning' | 'success'
+export type RequirementType = 'feature' | 'bugfix'
+export type RequirementTypeTagType = 'primary' | 'warning'
+export type RequirementStatus = 'active' | 'archived'
+export type RequirementStatusTagType = 'success' | 'info'
+export type WorkflowStage = 'requirement' | 'generating' | 'generated' | 'cased' | 'rendered'
+
+export const VERSION_STATUS_OPTIONS: ReadonlyArray<{ value: VersionStatus; label: string }> = [
+  { value: 'planning', label: '规划中' },
+  { value: 'in_progress', label: '研发中' },
+  { value: 'testing', label: '测试中' },
+  { value: 'released', label: '已发布' },
+  { value: 'archived', label: '已归档' },
+]
+
+export const VERSION_STATUS_LABELS: Record<string, string> = {
+  planning: '规划中',
+  in_progress: '研发中',
+  testing: '测试中',
+  released: '已发布',
+  archived: '已归档',
+}
+
+export const VERSION_STATUS_TAG_TYPES: Record<string, VersionStatusTagType> = {
+  planning: 'info',
+  in_progress: 'primary',
+  testing: 'warning',
+  released: 'success',
+  archived: 'info',
+}
+
+export function versionStatusLabel(status?: string | null): string {
+  if (!status) return ''
+  return VERSION_STATUS_LABELS[status] || status
+}
+
+export function versionStatusTagType(status?: string | null): VersionStatusTagType {
+  if (!status) return 'info'
+  return VERSION_STATUS_TAG_TYPES[status] ?? 'info'
+}
+
+export const REQUIREMENT_TYPE_OPTIONS: ReadonlyArray<{ value: RequirementType; label: string }> = [
+  { value: 'feature', label: '新功能' },
+  { value: 'bugfix', label: '问题修复' },
+]
+
+export const REQUIREMENT_TYPE_LABELS: Record<string, string> = {
+  feature: '新功能',
+  bugfix: '问题修复',
+}
+
+export const REQUIREMENT_TYPE_TAG_TYPES: Record<string, RequirementTypeTagType> = {
+  feature: 'primary',
+  bugfix: 'warning',
+}
+
+export function requirementTypeLabel(type?: string | null): string {
+  if (!type) return '新功能'
+  return REQUIREMENT_TYPE_LABELS[type] || type
+}
+
+export function requirementTypeTagType(type?: string | null): RequirementTypeTagType {
+  if (!type) return 'primary'
+  return REQUIREMENT_TYPE_TAG_TYPES[type] ?? 'primary'
+}
+
+export const REQUIREMENT_STATUS_LABELS: Record<string, string> = {
+  active: '进行中',
+  archived: '已归档',
+}
+
+export const REQUIREMENT_STATUS_TAG_TYPES: Record<string, RequirementStatusTagType> = {
+  active: 'success',
+  archived: 'info',
+}
+
+export function requirementStatusLabel(status?: string | null): string {
+  if (!status) return '进行中'
+  return REQUIREMENT_STATUS_LABELS[status] || status
+}
+
+export function requirementStatusTagType(status?: string | null): RequirementStatusTagType {
+  if (!status) return 'success'
+  return REQUIREMENT_STATUS_TAG_TYPES[status] ?? 'info'
+}
+
+export const WORKFLOW_STAGE_LABELS: Record<string, string> = {
+  requirement: '需求就绪',
+  generating: '生成中',
+  generated: '已生成草稿',
+  cased: '已入库用例',
+  rendered: '已生成平台产物',
+}
+
+export function workflowStageLabel(stage?: string | null): string {
+  if (!stage) return '需求就绪'
+  return WORKFLOW_STAGE_LABELS[stage] || stage
+}
+
+export type RequirementChangeClass =
+  | 'first_import'
+  | 'added'
+  | 'modified'
+  | 'continued'
+  | 'continued_doc_changed'
+  | 'removed'
+
+export const CHANGE_CLASS_LABELS: Record<string, string> = {
+  first_import: '首次接入',
+  added: '新增',
+  modified: '变更',
+  continued: '延续',
+  continued_doc_changed: '延续(文档有改动)',
+  removed: '移除',
+}
+
+export const CHANGE_CLASS_TAG_TYPES: Record<string, 'success' | 'warning' | 'danger' | 'info' | 'primary'> = {
+  first_import: 'primary',
+  added: 'success',
+  modified: 'warning',
+  continued: 'info',
+  continued_doc_changed: 'warning',
+  removed: 'danger',
+}
+
+export function changeClassLabel(cls?: string | null): string {
+  if (!cls) return ''
+  return CHANGE_CLASS_LABELS[cls] || cls
+}
+
+export function changeClassTagType(cls?: string | null): 'success' | 'warning' | 'danger' | 'info' | 'primary' {
+  if (!cls) return 'info'
+  return CHANGE_CLASS_TAG_TYPES[cls] ?? 'info'
+}
+
 export interface CaseConflictStrategyOption {
   value: CaseConflictStrategy
   label: string

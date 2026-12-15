@@ -817,3 +817,22 @@ def test_list_models_returns_raw_dsh_data_and_indexes_providers(tmp_app_data):
     # And the module-level wrapper is injectable as well.
     assert agent_gateway.list_models(transport=_transport(handler)) == payload
 
+
+def test_runtime_override_preserves_upload_and_pipeline_deadline(monkeypatch):
+    monkeypatch.setattr(agent_gateway.time, "monotonic", lambda: 100.0)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert request.url.host == "agent.invalid"
+        assert request.url.params["filename"] == "材料.md"
+        assert request.content == b"input"
+        assert request.extensions["timeout"]["read"] == 1.0
+        return httpx.Response(503)
+
+    with agent_gateway.override_runtime_config(base_url="https://agent.invalid", first_token_timeout_sec=60):
+        assert agent_gateway._request_timeout().read == 60
+        with agent_gateway.request_deadline(101.0), pytest.raises(AgentGatewayError) as exc:
+            agent_gateway.gateway.upload_file("session", "材料.md", b"input", transport=_transport(handler))
+        assert exc.value.http_status == 503
+    assert len(calls) == 1

@@ -1602,3 +1602,35 @@ def test_list_prompts_orders_active_before_inactive(tmp_app_data, monkeypatch):
     assert all(flag is True for flag in active_flags[:first_inactive_idx])
     assert all(flag is False for flag in active_flags[first_inactive_idx:])
 
+
+
+def test_shared_agent_config_never_exposes_private_templates(tmp_app_data, monkeypatch):
+    from app.services.agent_config import build_agent_instruction_prefix, resolve_agent_config
+
+    admin, project_id = _setup_auth_env(monkeypatch)
+    owner, _ = _create_user_and_login("agent_owner", project_id)
+    for path in ("/api/agent-configs", "/api/agent-configs/meta", "/api/agent-configs/effective"):
+        assert owner.get(path).status_code == 403
+    template = owner.post(
+        "/api/prompts", headers=_origin(),
+        json={"name": "owner-only", "type": "generate", "content": "personal text", "visibility": "private"},
+    ).json()
+    url = "/api/agent-configs"
+    payload = {"name": "agent", "module_key": "global", "prompt_template_id": template["id"]}
+    assert admin.post(url, headers=_origin(), json=payload).status_code == 404
+    prompt_url = f"/api/prompts/{template['id']}"
+    assert owner.put(prompt_url, headers=_origin(), json={"visibility": "shared"}).status_code == 200
+    created = admin.post(url, headers=_origin(), json=payload)
+    assert created.status_code == 201
+    with Session(get_engine()) as session:
+        before = resolve_agent_config(session)
+        assert "personal text" in build_agent_instruction_prefix(session, before)
+    assert owner.put(prompt_url, headers=_origin(), json={"visibility": "private"}).status_code == 200
+    config_url = f"{url}/{created.json()['id']}"
+    assert admin.put(config_url, headers=_origin(), json={"prompt_template_id": template["id"]}).status_code == 404
+    for row in (admin.get(url, params={"scope": "global"}).json()[0], admin.get(url + "/effective").json()):
+        assert row["prompt_template_id"] is None
+        assert row["prompt_template_name"] is None
+    with Session(get_engine()) as session:
+        assert build_agent_instruction_prefix(session, before) == ""
+        assert resolve_agent_config(session).prompt_template_id is None

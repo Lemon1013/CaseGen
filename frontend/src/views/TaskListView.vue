@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
@@ -14,6 +14,7 @@ import {
   updateTaskModel,
 } from '../api/tasks'
 import { listModels, type ModelConfig } from '../api/models'
+import { requirementTypeLabel, requirementTypeTagType } from '../utils/caseDictionaries'
 
 const router = useRouter()
 const route = useRoute()
@@ -24,11 +25,40 @@ const tasks = ref<TaskItem[]>([])
 const models = ref<ModelConfig[]>([])
 const retryModelIds = ref<Record<number, number | null>>({})
 
+const filterRequirementId = computed<number | undefined>(() => {
+  const raw = Array.isArray(route.query.requirement_id)
+    ? route.query.requirement_id[0]
+    : route.query.requirement_id
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+})
+
+const filterVersionId = computed<number | undefined>(() => {
+  const raw = Array.isArray(route.query.version_id)
+    ? route.query.version_id[0]
+    : route.query.version_id
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+})
+
+function clearFilter(param: 'requirement_id' | 'version_id') {
+  const query: Record<string, string> = {}
+  for (const [key, value] of Object.entries(route.query)) {
+    if (value === undefined || key === param) continue
+    const normalized = Array.isArray(value) ? String(value[0] ?? '') : String(value)
+    if (normalized) query[key] = normalized
+  }
+  void router.replace({ query })
+}
+
 async function load() {
   loading.value = true
   try {
     const [taskRows, modelRows] = await Promise.all([
-      listTasks(),
+      listTasks({
+        requirement_id: filterRequirementId.value,
+        version_id: filterVersionId.value,
+      }),
       listModels().catch(() => [] as ModelConfig[]),
     ])
     tasks.value = taskRows
@@ -100,6 +130,13 @@ async function handleDelete(row: TaskItem) {
   }
 }
 
+watch(
+  () => [route.query.requirement_id, route.query.version_id],
+  () => {
+    void load()
+  },
+)
+
 onMounted(load)
 </script>
 
@@ -118,6 +155,36 @@ onMounted(load)
       </div>
     </div>
 
+    <el-alert
+      v-if="filterVersionId !== undefined"
+      type="info"
+      show-icon
+      :closable="false"
+      class="filter-alert"
+    >
+      <template #title>
+        <span>当前仅显示版本 #{{ filterVersionId }} 下的生成任务</span>
+        <el-button size="small" type="primary" link class="clear-filter-btn" @click="clearFilter('version_id')">
+          查看全部版本
+        </el-button>
+      </template>
+    </el-alert>
+
+    <el-alert
+      v-if="filterRequirementId !== undefined"
+      type="info"
+      show-icon
+      :closable="false"
+      class="filter-alert"
+    >
+      <template #title>
+        <span>当前仅显示需求 #{{ filterRequirementId }} 下的生成任务</span>
+        <el-button size="small" type="primary" link class="clear-filter-btn" @click="clearFilter('requirement_id')">
+          查看全部需求
+        </el-button>
+      </template>
+    </el-alert>
+
     <el-table
       v-loading="loading"
       :data="tasks"
@@ -131,7 +198,26 @@ onMounted(load)
         </el-empty>
       </template>
       <el-table-column prop="id" label="ID" width="70" />
-      <el-table-column prop="title" label="标题" min-width="180" show-overflow-tooltip />
+      <el-table-column prop="title" label="标题" min-width="200" show-overflow-tooltip>
+        <template #default="{ row }">
+          <div class="task-title-cell">
+            <span class="task-title-text">{{ row.title || '（无标题）' }}</span>
+            <div class="task-meta-tags">
+              <el-tag
+                v-if="row.requirement_type"
+                :type="requirementTypeTagType(row.requirement_type)"
+                size="small"
+                effect="light"
+              >
+                {{ requirementTypeLabel(row.requirement_type) }}
+              </el-tag>
+              <el-tag v-if="row.version_name" size="small" effect="plain">
+                {{ row.version_name }}
+              </el-tag>
+            </div>
+          </div>
+        </template>
+      </el-table-column>
       <el-table-column label="状态" width="120">
         <template #default="{ row }">
           <el-tag :type="statusTagType(row.status)" size="small" effect="light">
@@ -239,5 +325,31 @@ onMounted(load)
 .retry-model {
   display: grid;
   gap: 10px;
+}
+
+.filter-alert {
+  margin-bottom: 14px;
+}
+
+.clear-filter-btn {
+  margin-left: 8px;
+}
+
+.task-title-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.task-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>

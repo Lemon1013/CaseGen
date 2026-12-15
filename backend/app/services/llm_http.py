@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Mapping
+from typing import Any
 from urllib.request import getproxies
 
 import httpx
@@ -96,3 +98,47 @@ def select_environment_proxy(url: str) -> str | None:
     if proxy_url.scheme not in ("http", "https", "socks5", "socks5h") or not proxy_url.host:
         raise ValueError("Invalid environment proxy URL")
     return proxy
+
+
+_LOOPBACK_WILDCARD_DOMAINS = ("lvh.me", "localtest.me", "localhost")
+
+
+def is_loopback_wildcard_host(host: str) -> bool:
+    """Return True for loopback wildcard domains (*.lvh.me, *.localtest.me, *.localhost)."""
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    return any(clean == dom or clean.endswith("." + dom) for dom in _LOOPBACK_WILDCARD_DOMAINS)
+
+
+def prepare_loopback_request(
+    url: str,
+    headers: Mapping[str, str],
+    *,
+    using_custom_transport: bool = False,
+) -> tuple[str, dict[str, str], dict[str, Any], bool]:
+    """Bypass Fake-IP TUN DNS hijacking and local self-signed CA checks for *.lvh.me loopback domains.
+
+    When connecting over a real network transport to a loopback wildcard host (e.g.
+    ``https://console.lvh.me/...`` or ``https://<slug>.lvh.me/api/v1/...``):
+    - Rewrites the socket target host to ``127.0.0.1`` while preserving the original
+      ``Host`` HTTP header and TLS ``sni_hostname`` extension so local Traefik routes
+      and presents the right vhost certificate even when Clash/TUN Fake-IP DNS intercepts
+      ``*.lvh.me`` to ``198.18.x.x``.
+    - Disables CA chain verification only for these strictly-loopback domains so local
+      self-signed / mkcert dev certificates work without weakening public HTTPS checks.
+    """
+    out_headers = dict(headers)
+    if using_custom_transport:
+        return url, out_headers, {}, True
+    parsed = httpx.URL(url)
+    host = (parsed.host or "").strip().lower()
+    if not is_loopback_wildcard_host(host):
+        return url, out_headers, {}, True
+
+    host_header = f"{host}:{parsed.port}" if parsed.port is not None else host
+    if not any(k.lower() == "host" for k in out_headers):
+        out_headers["Host"] = host_header
+    effective_url = str(parsed.copy_with(host="127.0.0.1"))
+    extensions: dict[str, Any] = {"sni_hostname": host} if parsed.scheme == "https" else {}
+    return effective_url, out_headers, extensions, False

@@ -36,6 +36,8 @@ function activeSpaceId(project: Project | null, requested: number | null) {
   return project.private_spaces.find((item) => item.id === project.default_wiki_space_id && item.status === 'active' && item.scope === 'project')?.id
 }
 
+const PROJECT_SCOPED_QUERY_KEYS = new Set(['version_id', 'requirement_id', 'conversation'])
+
 async function replaceProjectQuery(router: Router, projectId: number | null, spaceId: number | undefined) {
   const query = router.currentRoute.value.query
   const currentProjectId = Array.isArray(query.project_id) ? query.project_id[0] : query.project_id
@@ -43,7 +45,15 @@ async function replaceProjectQuery(router: Router, projectId: number | null, spa
   const nextProjectId = projectId ? String(projectId) : undefined
   const nextSpaceId = spaceId ? String(spaceId) : undefined
   if ((currentProjectId ?? undefined) === nextProjectId && (currentSpaceId ?? undefined) === nextSpaceId) return
-  await router.replace({ query: { ...query, project_id: nextProjectId, space_id: nextSpaceId } })
+  const nextQuery: Record<string, unknown> = { ...query }
+  if (currentProjectId && currentProjectId !== nextProjectId) {
+    for (const key of PROJECT_SCOPED_QUERY_KEYS) {
+      delete nextQuery[key]
+    }
+  }
+  nextQuery.project_id = nextProjectId
+  nextQuery.space_id = nextSpaceId
+  await router.replace({ query: nextQuery as LocationQuery })
 }
 
 /**

@@ -279,6 +279,21 @@ def test_empty_project_delete_removes_private_space_cleanly(tmp_app_data):
         assert session.get(WikiSpace, project["default_wiki_space_id"]) is None
 
 
+def test_project_delete_protects_agent_config_and_member_roster(tmp_app_data):
+    from app.models.agent_config import AgentConfig
+    from app.models.im import ProjectMember
+
+    client = TestClient(create_app())
+    for model, slug in ((AgentConfig, "agent-config"), (ProjectMember, "roster")):
+        project = client.post("/api/projects", json={"name": slug, "slug": slug}).json()
+        with Session(get_engine()) as session:
+            session.add(model(project_id=project["id"], name=slug))
+            session.commit()
+        response = client.delete(f"/api/projects/{project['id']}")
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Project contains business data"
+
+
 def test_project_delete_and_archive_safety_guards(tmp_app_data):
     client = TestClient(create_app())
     default = next(item for item in client.get("/api/projects").json() if item["slug"] == "default")

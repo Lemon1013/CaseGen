@@ -16,6 +16,7 @@ from sqlmodel import Session, col, select
 from app.db import get_engine, get_session
 from app.models.entities import (
     CaseDraft,
+    DeliveryVersion,
     DraftTestPointLink,
     GenerationTask,
     ModelConfig,
@@ -90,6 +91,7 @@ from app.services.task_pipeline import (
 )
 from app.services.pipeline.revise import resolve_review_selection
 from app.services.coverage import build_coverage
+from app.services.delivery_trace import dump_links_json
 from app.services.task_citations import effective_citation_counts, effective_task_citations
 from app.services.case_management import (
     CaseKeyConflictError,
@@ -537,6 +539,12 @@ def to_task_out(
         user_profiles,
     )
 
+    version_row = (
+        session.get(DeliveryVersion, requirement.version_id)
+        if requirement is not None and requirement.version_id is not None
+        else None
+    )
+
     return TaskOut(
         id=task.id,
         requirement_id=task.requirement_id,
@@ -550,6 +558,13 @@ def to_task_out(
         title=requirement.title if requirement else None,
         description=requirement.description if requirement else None,
         focus_tags=_tags_list(requirement),
+        version_id=requirement.version_id if requirement else None,
+        version_name=version_row.name if version_row else None,
+        requirement_type=(
+            getattr(requirement, "requirement_type", None) or "feature"
+            if requirement
+            else "feature"
+        ),
         citation_count=_citation_count(session, task.id),
         latest_draft_snippet=snippet,
         latest_draft_version=version,
@@ -601,6 +616,22 @@ def _batch_to_task_out(
             if row.id is not None
         }
         if requirement_ids
+        else {}
+    )
+    version_ids = list(
+        {int(req.version_id) for req in req_map.values() if req.version_id is not None}
+    )
+    version_name_map: dict[int, str] = (
+        {
+            int(vid): str(name)
+            for vid, name in session.exec(
+                select(DeliveryVersion.id, DeliveryVersion.name).where(
+                    DeliveryVersion.id.in_(version_ids)
+                )
+            ).all()
+            if vid is not None
+        }
+        if version_ids
         else {}
     )
 
@@ -769,6 +800,17 @@ def _batch_to_task_out(
                 title=requirement.title if requirement else None,
                 description=requirement.description if requirement else None,
                 focus_tags=_tags_list(requirement),
+                version_id=requirement.version_id if requirement else None,
+                version_name=(
+                    version_name_map.get(int(requirement.version_id))
+                    if requirement and requirement.version_id is not None
+                    else None
+                ),
+                requirement_type=(
+                    getattr(requirement, "requirement_type", None) or "feature"
+                    if requirement
+                    else "feature"
+                ),
                 citation_count=citation_counts.get(tid, 0),
                 latest_draft_snippet=snippet,
                 latest_draft_version=version,
@@ -925,6 +967,11 @@ def create_task(
             raise HTTPException(status_code=422, detail="Requirement not found")
         if requirement.project_id is not None and requirement.project_id != project_id:
             raise HTTPException(status_code=422, detail="Requirement belongs to another project")
+        if getattr(requirement, "status", "active") == "archived":
+            raise HTTPException(
+                status_code=409,
+                detail="已归档的需求无法新建生成任务，请先恢复需求",
+            )
         requirement.project_id = project_id
         if body.title is not None and body.title.strip():
             requirement.title = body.title.strip()
@@ -941,12 +988,21 @@ def create_task(
                 status_code=422,
                 detail="title and description are required when requirement_id is omitted",
             )
+        if body.version_id is not None:
+            version_row = session.get(DeliveryVersion, body.version_id)
+            if version_row is None or version_row.project_id != project_id:
+                raise HTTPException(status_code=422, detail="Version not found in project")
         requirement = Requirement(
             project_id=project_id,
+            version_id=body.version_id,
             title=(body.title or "").strip(),
             description=(body.description or "").strip(),
             focus_tags_json=json.dumps(body.focus_tags or [], ensure_ascii=False),
             source_filename=body.source_filename or None,
+            requirement_type=body.requirement_type,
+            status="active",
+            requirement_links_json=dump_links_json(body.requirement_links),
+            defect_links_json=dump_links_json(body.defect_links),
         )
         session.add(requirement)
         session.commit()
@@ -1023,12 +1079,22 @@ def create_task(
 @router.get("", response_model=List[TaskOut])
 def list_tasks(
     project_id: int | None = Query(default=None, ge=1),
+    requirement_id: int | None = Query(default=None, ge=1),
+    version_id: int | None = Query(default=None, ge=1),
     session: Session = Depends(get_session),
     request: Request = None,
 ) -> list[TaskOut]:
     statement = select(GenerationTask)
     if project_id is not None:
         statement = statement.where(GenerationTask.project_id == project_id)
+    if requirement_id is not None:
+        statement = statement.where(GenerationTask.requirement_id == requirement_id)
+    if version_id is not None:
+        statement = statement.where(
+            GenerationTask.requirement_id.in_(
+                select(Requirement.id).where(Requirement.version_id == version_id)
+            )
+        )
     rows = list(session.exec(statement.order_by(col(GenerationTask.id).desc())).all())
     return _batch_to_task_out(session, rows, user=_request_user(request))
 
@@ -1537,7 +1603,6 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
         # SQLite id reuse while a queued/running job could still act on it.
         raise HTTPException(status_code=409, detail="Cannot delete a task while it is running")
 
-    requirement_id = task.requirement_id
     review_runs = session.exec(select(TaskReviewRun).where(TaskReviewRun.task_id == task_id)).all()
     review_cleanup = [
         {"id": run.id, "session_id": run.dsh_session_id, "workspace_id": run.dsh_workspace_id}
@@ -1592,20 +1657,6 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
         session.delete(checkpoint)
 
     session.delete(task)
-    session.flush()
-
-    # Requirement is created 1:1 with the task; drop it if nothing else references it.
-    other = session.exec(
-        select(GenerationTask).where(GenerationTask.requirement_id == requirement_id)
-    ).first()
-    has_cases = session.exec(
-        select(TestCase.id).where(TestCase.requirement_id == requirement_id)
-    ).first()
-    if other is None and has_cases is None:
-        req = session.get(Requirement, requirement_id)
-        if req is not None:
-            session.delete(req)
-
     session.commit()
     cleanup_review_runs(review_cleanup)
     cleanup_retrieval_runs(retrieval_cleanup)

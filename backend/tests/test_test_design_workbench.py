@@ -665,3 +665,16 @@ def test_legacy_finalize_and_old_generating_recovery(tmp_app_data, monkeypatch):
         run_generate(session, int(row.id), chat_fn=lambda **kwargs: point)
         session.refresh(row)
         assert row.status == "awaiting_test_point_confirmation"
+
+
+def test_requirement_optimize_accepts_full_delivery_title(tmp_app_data, monkeypatch):
+    client = TestClient(create_app())
+    title = "标题" * 100
+    monkeypatch.setattr(
+        "app.api.tasks._REQUIREMENT_OPTIMIZE_CHAT_FN",
+        lambda **kwargs: json.dumps({"title": title, "description": "优化描述"}),
+    )
+    body = {"title": title, "description": "原描述", "model_id": _model(client)}
+    url = "/api/tasks/requirement-optimize"
+    assert client.post(url, json=body).json()["title"] == title
+    assert client.post(url, json={**body, "title": title + "字"}).status_code == 422

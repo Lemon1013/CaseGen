@@ -35,6 +35,42 @@ export interface ModelPingResult {
   content: string
 }
 
+export interface DiscoveredModelItem {
+  id: string
+  owned_by: string
+}
+
+export interface ModelDiscoverRequest {
+  base_url?: string
+  api_key?: string
+  model_id?: number
+}
+
+export interface ModelDiscoverResult {
+  models: DiscoveredModelItem[]
+  total: number
+}
+
+export interface ModelBatchItem {
+  name?: string
+  model_name: string
+  is_default?: boolean
+}
+
+export interface ModelBatchCreateRequest {
+  base_url?: string
+  api_key?: string
+  source_model_id?: number
+  protocol?: 'chat_completions' | 'responses'
+  items: ModelBatchItem[]
+  skip_existing?: boolean
+}
+
+export interface ModelBatchCreateResult {
+  created: ModelConfig[]
+  skipped: string[]
+}
+
 export function listModels() {
   return api<ModelConfig[]>('/api/models')
 }
@@ -67,4 +103,18 @@ export function notifyModelsUpdated() {
 
 export function pingModel(id: number) {
   return api<ModelPingResult>(`/api/models/${id}/ping`, { method: 'POST' })
+}
+
+export function discoverModels(body: ModelDiscoverRequest) {
+  return api<ModelDiscoverResult>('/api/models/discover', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function batchCreateModels(body: ModelBatchCreateRequest) {
+  return api<ModelBatchCreateResult>('/api/models/batch', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
 }

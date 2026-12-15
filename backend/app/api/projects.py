@@ -5,17 +5,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.db import get_session
+from app.models.agent_config import AgentConfig
 from app.models.entities import (
     DataPool,
+    DeliveryVersion,
     GenerationTask,
     ManagedPlatformCase,
     PlatformProfile,
     PlatformRenderRun,
     Project,
     Requirement,
+    RequirementBaseline,
+    ServiceToken,
     WikiSpace,
 )
 from app.models.external_wiki import ProjectKnowledgeSource
+from app.models.im import MonitorImChat, ProjectMember
+from app.models.req_monitor import MonitorConfig, MonitorDelivery, MonitorReqSnapshot
 from app.schemas.projects import (
     ProjectCreate,
     ProjectKnowledgeSourceSummary,
@@ -80,9 +86,18 @@ def _get(session: Session, project_id: int) -> Project:
 
 def _project_has_data(session: Session, project_id: int, space_ids: list[int]) -> bool:
     direct = (
+        (DeliveryVersion, DeliveryVersion.project_id),
         (Requirement, Requirement.project_id),
+        (RequirementBaseline, RequirementBaseline.project_id),
+        (ServiceToken, ServiceToken.project_id),
         (GenerationTask, GenerationTask.project_id),
         (ProjectKnowledgeSource, ProjectKnowledgeSource.project_id),
+        (MonitorConfig, MonitorConfig.project_id),
+        (MonitorDelivery, MonitorDelivery.project_id),
+        (MonitorReqSnapshot, MonitorReqSnapshot.project_id),
+        (MonitorImChat, MonitorImChat.project_id),
+        (ProjectMember, ProjectMember.project_id),
+        (AgentConfig, AgentConfig.project_id),
     )
     if any(session.exec(select(model.id).where(column == project_id)).first() is not None for model, column in direct):
         return True

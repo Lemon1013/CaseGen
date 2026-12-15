@@ -3,16 +3,30 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.requirements import (
+    MAX_EXTERNAL_LINKS,
+    ExternalLinkItem,
+    RequirementTypeLiteral,
+)
+
 
 class TaskCreate(BaseModel):
     """Create a task from an inline requirement or an existing requirement."""
 
     requirement_id: Optional[int] = Field(default=None, ge=1)
-    title: Optional[str] = Field(default=None, max_length=120)
+    title: Optional[str] = Field(default=None, max_length=200)
     description: Optional[str] = Field(default=None, max_length=20000)
     # Original requirement-document filename for inline requirements created
     # from an imported file; ignored when an existing requirement_id is used.
     source_filename: Optional[str] = Field(default=None, max_length=255)
+    version_id: Optional[int] = Field(default=None, ge=1)
+    requirement_type: RequirementTypeLiteral = "feature"
+    requirement_links: List[ExternalLinkItem] = Field(
+        default_factory=list, max_length=MAX_EXTERNAL_LINKS
+    )
+    defect_links: List[ExternalLinkItem] = Field(
+        default_factory=list, max_length=MAX_EXTERNAL_LINKS
+    )
     # None means “not provided”; [] is an explicit request to clear tags on
     # an existing requirement.
     focus_tags: Optional[List[str]] = Field(default=None, max_length=30)
@@ -84,6 +98,9 @@ class TaskOut(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     focus_tags: List[str] = Field(default_factory=list)
+    version_id: Optional[int] = None
+    version_name: Optional[str] = None
+    requirement_type: str = "feature"
     citation_count: int = 0
     latest_draft_snippet: Optional[str] = None
     latest_draft_version: Optional[int] = None
@@ -251,7 +268,7 @@ class TestPointConfirmRequest(TestPointEditRequest):
 
 
 class RequirementOptimizeRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=20000)
     focus_tags: List[str] = Field(default_factory=list, max_length=30)
     model_id: Optional[int] = Field(default=None, ge=1)

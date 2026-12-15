@@ -1,5 +1,29 @@
 # Repository Guidelines
 
+## 1. 项目坐标
+
+- **项目是什么**：CaseGen —— 面向金融/交易所等高严谨业务场景、质量优先的 AI 测试用例生成与管理平台（涵盖版本交付、需求管理、1:N 外部知识库检索、双人工检查点逐点流式生成、AI 独立评审、DSH Agent 多轮对话、用例库管理及多平台用例适配）。
+- **技术栈**：
+  - 前端：Vue 3.5 + TypeScript + Vite 8 + Vue Router 5 + Pinia 4 + Element Plus + `markdown-it` + `json5`
+  - 后端：Python 3.11+ + FastAPI + SQLModel + SQLite（`data/meta/app.db`）+ `httpx` + `pypdf` + `python-docx`
+  - 测试：`pytest` + `pytest-asyncio`
+- **包管理器**：
+  - 后端：`pip`（虚拟环境 `backend/.venv`，依赖清单 `backend/requirements.txt`；注意当前代码需兼容 `sqlmodel<0.0.30`）
+  - 前端：`npm`（Node.js 18+，锁文件 `frontend/package-lock.json`）
+- **仓库结构**：
+  - `docs/` —— 需求、设计规格、实施计划、评测说明与验收文档的唯一存放地
+  - `backend/app/` —— 后端生产代码（`api/`、`services/`、`models/`、`schemas/`、`default_prompts/`）
+  - `backend/tests/` —— 后端自动化测试代码，目录与测试命名（`test_<功能>.py`）与后端生产模块对齐
+  - `frontend/src/` —— 前端生产代码（`views/`、`components/`、`api/`、`router/`、`layouts/`、`stores/`、`composables/`、`utils/`）
+  - `deploy/` —— Win10 离线部署脚本与 DSH Agent 预设插件
+  - `tools/` —— 独立评测与运行验收脚本（保持独立）
+  - `fixtures/` —— 演示样例文档；`data/` —— 运行时 SQLite 与上传文件（不纳入版本控制）
+- **本机启动**：
+  - 一键脚本（Windows PowerShell，前端 `http://127.0.0.1:5051`、后端 `http://127.0.0.1:5050`）：仓库根目录执行 `.\start.ps1` 启动、`.\stop.ps1` 停止
+  - 手动双进程开发模式：
+    - 后端：`cd backend && .\.venv\Scripts\Activate.ps1 && uvicorn app.main:app --reload --host 0.0.0.0 --port 8000`
+    - 前端：`cd frontend && npm run dev`（默认 `http://127.0.0.1:5173`，`/api` 代理至 `8000`）
+
 ## 项目结构与模块划分
 
 CaseGen 是 Vue 3 + FastAPI 的单仓应用（内嵌 Wiki 2.0 已下线，统一采用外部知识库 + 模块化生成流水线 + DSH Agent 架构）。
@@ -56,3 +80,24 @@ Python 使用四空格缩进、类型注解和 `snake_case`；类使用 `PascalC
 ## 配置与安全
 
 从 `backend/.env.example` 创建本地 `.env`，不要提交任何真实 `.env` 或密钥。模型 API Key 与外部知识库凭据存于本地 SQLite（`data/meta/app.db`），`data/` 备份包含敏感信息。不要提交 `.venv/`、`node_modules/`、`frontend/dist/`、`.run/`、数据库、离线发布压缩包（`CaseGen-*.zip` / `*.tar.gz`）或客户上传文档。
+
+## 不可违背的铁律（Hard Rules）
+
+- **需求先行**：任何功能改动必须能追溯到一条需求编号（见第 4 节）。没有编号的需求，先建编号再写代码。
+- **文档同 Commit**：代码与 `docs/` 下的需求文档、用户说明、使用说明、测试用例必须在同一次提交中更新，不允许「代码先合、文档后补」。
+- **测试不减**：任何一次变更都不允许降低原有测试通过率。改坏了旧用例，要么修代码，要么走需求变更流程显式声明行为变更（见第 6 节）。
+- **最小 Diff**：不得借修 Bug 之名重构周边历史代码；不得顺手格式化无关文件。
+- **禁止项**：
+  - 严禁修改数据库历史迁移文件，结构变更一律新增迁移；
+  - 严禁在代码、文档、用例中写入密钥、Token、内网地址、真实用户数据；
+  - 严禁自动执行 `git push`、发布、删除分支等对外不可逆操作。
+- **权限分层**：
+  - ✅ 可自主执行：读文件、检索、跑测试、跑 lint、格式化、写文档与用例；
+  - ❓ 需求有歧义时先提问，不猜。
+
+## 沟通与输出约定
+
+- 全程用简体中文回复，代码标识符、命令、日志保持英文原文。
+- 回复先给结论与改动清单（改了哪些文件、对应哪个需求编号、跑了哪些用例），再给细节。
+- 遇到不确定的需求：列出你的理解 + 最多 3 个候选方案，让我选，不要自行拍板。
+- 发现自己此前写错的文档或用例，主动指出并修正，不静默略过。
