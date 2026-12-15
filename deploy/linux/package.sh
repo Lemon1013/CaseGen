@@ -223,12 +223,13 @@ cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-retrieval" "${DSH_OUT}/casegen-re
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-retrieval-tool-restrict" "${DSH_OUT}/casegen-retrieval-tool-restrict"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict" "${DSH_OUT}/casegen-tool-restrict"
 
-# 4b. casegen-testcase (打包为自包含 bundle：内嵌 tool-restrict 与 skills，去除本机绝对路径)
+# 4b. casegen-testcase (打包为自包含 bundle：内嵌 tool-restrict、chat-scope 与 skills，去除本机绝对路径)
 TESTCASE_DST="${DSH_OUT}/casegen-testcase"
 mkdir -p "${TESTCASE_DST}/skills"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-testcase/cordis.patch.yml" "${TESTCASE_DST}/cordis.patch.yml"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict/casegen-tool-restrict-entry.mjs" "${TESTCASE_DST}/"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict/casegen-tool-restrict.mjs" "${TESTCASE_DST}/"
+cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict/chat-scope.mjs" "${TESTCASE_DST}/"
 cp -a "${REPO_ROOT}/deploy/dsh-presets/casegen-tool-restrict/tool-restrict.mjs" "${TESTCASE_DST}/"
 cp -a "${REPO_ROOT}/.agents/skills/." "${TESTCASE_DST}/skills/"
 
@@ -240,19 +241,21 @@ from pathlib import Path
 dst = Path(sys.argv[1])
 pkg = {
     "name": "@local/dsh-casegen-testcase-preset",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "private": True,
     "type": "module",
     "exports": {
         "./package.json": "./package.json",
         "./casegen-tool-restrict-entry.mjs": "./casegen-tool-restrict-entry.mjs",
         "./casegen-tool-restrict.mjs": "./casegen-tool-restrict.mjs",
+        "./chat-scope.mjs": "./chat-scope.mjs",
         "./tool-restrict.mjs": "./tool-restrict.mjs",
     },
     "files": [
         "cordis.patch.yml",
         "casegen-tool-restrict-entry.mjs",
         "casegen-tool-restrict.mjs",
+        "chat-scope.mjs",
         "tool-restrict.mjs",
         "skills",
     ],
@@ -319,6 +322,7 @@ required = [
     "dsh-plugins/README.md",
     "dsh-plugins/casegen-testcase/package.json",
     "dsh-plugins/casegen-testcase/cordis.patch.yml",
+    "dsh-plugins/casegen-testcase/chat-scope.mjs",
     "dsh-plugins/casegen-testcase/skills/api-testing-expert/SKILL.md",
     "dsh-plugins/casegen-review/package.json",
     "dsh-plugins/casegen-review/cordis.patch.yml",
@@ -328,10 +332,10 @@ required = [
     "dsh-plugins/casegen-retrieval/retrieval-tool-restrict.mjs",
     "dsh-plugins/casegen-retrieval/retrieval-scope.mjs",
     "dsh-plugins/casegen-retrieval-tool-restrict/scope-selftest.mjs",
-    "dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.0.0.tgz",
+    "dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.1.0.tgz",
     "dsh-plugins/dist/local-dsh-casegen-review-preset-1.0.0.tgz",
     "dsh-plugins/dist/local-dsh-casegen-retrieval-preset-1.1.0.tgz",
-    "dsh-plugins/dist/local-dsh-casegen-tool-restrict-1.0.0.tgz",
+    "dsh-plugins/dist/local-dsh-casegen-tool-restrict-1.1.0.tgz",
 ]
 for rel in required:
     if not (root / rel).is_file():

@@ -1,17 +1,19 @@
 {
   "name": "@local/dsh-casegen-tool-restrict",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "exports": {
     "./tool-restrict.mjs": "./tool-restrict.mjs",
     "./casegen-tool-restrict.mjs": "./casegen-tool-restrict.mjs",
-    "./casegen-tool-restrict-entry.mjs": "./casegen-tool-restrict-entry.mjs"
+    "./casegen-tool-restrict-entry.mjs": "./casegen-tool-restrict-entry.mjs",
+    "./chat-scope.mjs": "./chat-scope.mjs"
   },
   "files": [
     "tool-restrict.mjs",
     "casegen-tool-restrict.mjs",
     "casegen-tool-restrict-entry.mjs",
+    "chat-scope.mjs",
     "selftest.mjs"
   ]
 }

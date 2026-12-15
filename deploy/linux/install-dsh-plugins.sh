@@ -23,7 +23,7 @@ usage() {
 用法: ./dsh-plugins/install-dsh-plugins.sh [选项]
 
 将 CaseGen 的三个自包含 DSH 插件包安装到指定的 DSH profile：
-  1) @local/dsh-casegen-testcase-preset (casegen-testcase，内含工具守卫与专家技能)
+  1) @local/dsh-casegen-testcase-preset (casegen-testcase，内含工具守卫、项目知识库 MCP 范围守卫与专家技能)
   2) @local/dsh-casegen-review-preset   (casegen-review，内含只读路径守卫)
   3) @local/dsh-casegen-retrieval-preset (casegen-retrieval，内含知识源范围守卫)
 
@@ -37,7 +37,7 @@ usage() {
 提示:
   - 若目标环境使用 DSH Electron 的 "desktop" profile，DSH CLI 会拒绝直接管理 desktop；
     请在 Electron 插件管理界面或 plugin_manager 工具中通过 action=install_bundle 安装：
-      * dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.0.0.tgz
+      * dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.1.0.tgz
       * dsh-plugins/dist/local-dsh-casegen-review-preset-1.0.0.tgz
       * dsh-plugins/dist/local-dsh-casegen-retrieval-preset-1.1.0.tgz
     （或直接填入三个 preset 目录的绝对路径）
@@ -79,7 +79,7 @@ done
 TESTCASE_DIR="${PLUGINS_ROOT}/casegen-testcase"
 REVIEW_DIR="${PLUGINS_ROOT}/casegen-review"
 RETRIEVAL_DIR="${PLUGINS_ROOT}/casegen-retrieval"
-TESTCASE_TGZ="${PLUGINS_ROOT}/dist/local-dsh-casegen-testcase-preset-1.0.0.tgz"
+TESTCASE_TGZ="${PLUGINS_ROOT}/dist/local-dsh-casegen-testcase-preset-1.1.0.tgz"
 REVIEW_TGZ="${PLUGINS_ROOT}/dist/local-dsh-casegen-review-preset-1.0.0.tgz"
 RETRIEVAL_TGZ="${PLUGINS_ROOT}/dist/local-dsh-casegen-retrieval-preset-1.1.0.tgz"
 

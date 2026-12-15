@@ -8,8 +8,9 @@
 dsh-plugins/
 ├── casegen-testcase/              # 对话生成用例预设包 (@local/dsh-casegen-testcase-preset)
 │   ├── package.json
-│   ├── cordis.patch.yml           # 自包含配置：引用自身工具守卫与内嵌 skills/
+│   ├── cordis.patch.yml           # 自包含配置：引用自身工具守卫、对话 MCP 范围守卫与内嵌 skills/
 │   ├── casegen-tool-restrict*.mjs # 工具白名单守卫
+│   ├── chat-scope.mjs             # 对话模式项目级外部知识库 MCP 范围守卫
 │   └── skills/                    # 随包打包的专家技能 (api-testing-expert / webapp-testing-expert)
 ├── casegen-review/                # 流水线评审预设包 (@local/dsh-casegen-review-preset)
 │   ├── package.json
@@ -21,10 +22,10 @@ dsh-plugins/
 ├── casegen-retrieval/             # 检索预设、工具白名单与每任务知识库范围守卫
 ├── casegen-retrieval-tool-restrict/ # 检索与范围守卫离线自测
 ├── dist/                          # npm pack 离线归档 (.tgz)
-│   ├── local-dsh-casegen-testcase-preset-1.0.0.tgz
+│   ├── local-dsh-casegen-testcase-preset-1.1.0.tgz
 │   ├── local-dsh-casegen-review-preset-1.0.0.tgz
 │   ├── local-dsh-casegen-retrieval-preset-1.1.0.tgz
-│   └── local-dsh-casegen-tool-restrict-1.0.0.tgz
+│   └── local-dsh-casegen-tool-restrict-1.1.0.tgz
 ├── install-dsh-plugins.sh         # CLI 一键安装脚本
 └── README.md
 ```
@@ -51,7 +52,7 @@ dsh-plugins/
 
 DSH CLI 禁止直接修改 `desktop` profile。请在 DSH Electron 的**插件管理**页面安装本地包，或在具备 `plugin_manager` 的会话中执行 `action=install_bundle`，依次安装以下三个包（`.tgz` 或目录均可）：
 
-1. `.../dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.0.0.tgz`（或 `.../dsh-plugins/casegen-testcase`）
+1. `.../dsh-plugins/dist/local-dsh-casegen-testcase-preset-1.1.0.tgz`（或 `.../dsh-plugins/casegen-testcase`）
 2. `.../dsh-plugins/dist/local-dsh-casegen-review-preset-1.0.0.tgz`（或 `.../dsh-plugins/casegen-review`）
 3. `.../dsh-plugins/dist/local-dsh-casegen-retrieval-preset-1.1.0.tgz`（或 `.../dsh-plugins/casegen-retrieval`）
 
@@ -87,4 +88,4 @@ RETRIEVAL_AGENT_MAX_TOOL_CALLS=24
 
 重启 CaseGen 后端即可生效。
 
-检索 preset 安装后，还需在同一 DSH profile 配置 WeKnora/Django MCP，服务名应与 CaseGen 知识源的 `mcp_server_name` 一致。CaseGen 为每次检索创建范围清单；守卫只允许访问该项目绑定的库，并保留可核验的工具证据。CaseGen 与 DSH 需共享工作目录的绝对路径，异机部署不能仅修改服务地址后直接使用。
+检索 preset 与对话 preset（`casegen-testcase` 1.1.0）安装后，还需在同一 DSH profile 配置 WeKnora/Django MCP，服务名应与 CaseGen 知识源的 `mcp_server_name` 一致。CaseGen 为每次检索任务创建 `.casegen-retrieval-scope.json`，并在每轮 Agent 对话前原子同步 `.casegen-chat-scope.json`；守卫只允许访问该项目绑定的知识库。CaseGen 与 DSH 需共享工作目录的绝对路径，异机部署不能仅修改服务地址后直接使用。

@@ -1,22 +1,19 @@
 // CaseGen「测试用例生产」preset 的工具收紧守卫。
 //
-// 该 preset 只需要只读查阅知识空间与调用专家技能，不应当拥有继承自全局层的
-// 任何 MCP、shell、终端、子代理、团队、会话、插件管理等能力。
+// 该 preset 允许：
+//  1) 基础 6 工具：只读附件与调用专家技能（read / read_image / glob / grep / todo_write / skill）；
+//  2) 受控外部知识库只读 MCP：由 CaseGen 在项目共享工作区原子写入 `.casegen-chat-scope.json`，
+//     仅放行当前项目绑定知识源对应的 WeKnora / LLM-Wiki 只读检索与补读工具，并在每次调用时
+//     实时重读范围文件校验参数与归属（项目未绑定或范围文件缺失/损坏时 fail-closed，不暴露任何 MCP）。
+//  3) 禁止 shell、写文件、终端、子代理、团队、会话、插件管理以及任何未绑定 MCP 工具。
 //
-// DSH 0.2.1 起 tools.restrict() / tools.guard() 必须注册在 agent scoped context 上：
-// 在插件 apply 的全局 ctx 上调用 restrict 会抛
-// "tools.restrict() requires a scoped context (agent.ctx): ..."，导致插件 never started。
-// 因此改为在每个 agent 的 agent/created 事件里安装两层防线：
-//  1) agent.ctx.tools.restrict({ allow: [...ALLOWED_TOOL_NAMES] })：只保留六工具白名单；
-//     它只过滤“继承面”，不影响 preset 自己 scoped 注册的 read/read_image/glob/
-//     grep/todo_write/skill，因此无需逐个列举 71 个 MCP 工具名。
-//  2) agent.ctx.tools.guard(...)：执行期白名单兜底，任何非上述六种工具一律拒绝。
-//
-// 所有 agent 级 disposer 都包在一个 agent.ctx.effect() 中，并按 agent 记录在插件
-// 自己的 Map 里：agent dispose 或插件卸载时都会清理，避免泄漏。
+// DSH 0.2.1 起 tools.restrict() / tools.guard() 必须注册在 agent scoped context 上，
+// 所有 agent 级 disposer 都包在 agent.ctx.effect() 中并在 dispose / 插件卸载时清理。
 //
 // 注意：插件行名称必须是从 profile 目录可解析的裸包说明符
-// '@local/dsh-casegen-tool-restrict/casegen-tool-restrict-entry.mjs'，不能写成相对路径。
+// '@local/dsh-casegen-tool-restrict/casegen-tool-restrict-entry.mjs'（或自包含 preset 包路径）。
+import { createChatScopeController, isReservedScopeFileAccess } from './chat-scope.mjs'
+
 export const name = 'casegen-tool-restrict'
 
 export const inject = ['tools', 'agents', 'agentPresets']
@@ -32,20 +29,26 @@ const ALLOWED_TOOL_NAMES = new Set([
 
 export { ALLOWED_TOOL_NAMES }
 
-function createGuard() {
+function createGuard(scopeController) {
   return (exec) => {
     const toolName = exec?.name
     if (typeof toolName !== 'string' || toolName.length === 0) {
       return '工具名无效，已拒绝'
     }
     if (ALLOWED_TOOL_NAMES.has(toolName)) {
-      return
+      if (isReservedScopeFileAccess(exec)) {
+        return '禁止访问系统范围配置文件，已拒绝'
+      }
+      return undefined
+    }
+    if (scopeController && toolName.startsWith('mcp__')) {
+      return scopeController.guardMcp(exec)
     }
     return `工具 "${toolName}" 不在 CaseGen 测试用例生产白名单内，已拒绝`
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const installed = new Map()
 
   const install = (agent) => {
@@ -56,9 +59,15 @@ export function apply(ctx) {
     if (ctx.agentPresets.composedPreset(agent.ctx) !== 'casegen-testcase') return
 
     const dispose = agent.ctx.effect(() => {
-      const disposeRestrict = agent.ctx.tools.restrict({ allow: [...ALLOWED_TOOL_NAMES] })
-      const disposeGuard = agent.ctx.tools.guard(createGuard())
+      const scopeController = createChatScopeController(agent, config)
+      const allow = [...ALLOWED_TOOL_NAMES, ...scopeController.allowedMcpTools]
+      const disposeRestrict = agent.ctx.tools.restrict({ allow })
+      const disposeGuard = agent.ctx.tools.guard(createGuard(scopeController))
+      const disposeObserver = typeof agent.ctx?.on === 'function'
+        ? agent.ctx.on('tools/result', scopeController.observe)
+        : null
       return () => {
+        if (typeof disposeObserver === 'function') disposeObserver()
         disposeGuard()
         disposeRestrict()
       }
