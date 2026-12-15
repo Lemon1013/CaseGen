@@ -161,11 +161,11 @@ class WeKnoraProvider:
                 ),
                 ProviderFieldSpec(
                     key="mcp_server_name",
-                    label="DSH MCP 服务名（Agent 检索）",
+                    label="DSH MCP 服务名（Agent 检索/对话）",
                     field_type="text",
                     default="weknora",
                     required=False,
-                    help_text="须与 DSH 注册的 MCP serverName 一致；仅影响 Agent 检索，同一服务可绑定多个知识库",
+                    help_text="须与 DSH 注册的 MCP serverName 一致；同一服务可绑定多个知识库",
                 ),
                 ProviderFieldSpec(
                     key="top_k",

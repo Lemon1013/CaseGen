@@ -128,6 +128,14 @@ class LlmWikiDjangoProvider:
                     required=False,
                 ),
                 ProviderFieldSpec(
+                    key="mcp_server_name",
+                    label="DSH MCP 服务名（Agent 检索/对话）",
+                    field_type="text",
+                    default="casegen_wiki",
+                    required=False,
+                    help_text="须与 DSH 注册的 MCP serverName 一致；同一服务可绑定多个项目",
+                ),
+                ProviderFieldSpec(
                     key="top_k",
                     label="单源检索条数",
                     field_type="number",

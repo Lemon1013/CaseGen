@@ -279,6 +279,37 @@ def test_run_code_tool_call_still_emits_boundary():
     assert stats.tool_call_frames == 1
 
 
+def test_mcp_knowledge_tool_call_emits_anonymized_notice():
+    body = _assemble([
+        (
+            "tool_call",
+            json.dumps({
+                "name": "mcp__weknora__search_knowledge",
+                "arguments": {"query": "secret-query", "knowledge_base_ids": ["11111111-1111-4111-8111-111111111111"]},
+            }),
+        ),
+        (
+            "tool_call",
+            json.dumps({
+                "name": "mcp__casegen_wiki__wiki_read_evidence",
+                "arguments": {"projectId": "22222222-2222-4222-8222-222222222222", "chunkId": 9},
+            }),
+        ),
+        ("delta", json.dumps({"delta": "final", "seq": 1})),
+        ("turn_end", json.dumps({"reason": {"kind": "completed"}})),
+    ])
+    stats = DshTurnStats()
+    events = list(_iter_prompt_events(_sse_response(body), stats=stats, session_id="s"))
+
+    tool_events = [e for e in events if e.kind == "tool_call"]
+    assert [e.text for e in tool_events] == ["正在查阅知识库…", "正在查阅知识库…"]
+    serialized = json.dumps([e.as_dict() for e in tool_events], ensure_ascii=False)
+    assert "secret-query" not in serialized
+    assert "weknora" not in serialized
+    assert "casegen_wiki" not in serialized
+    assert stats.tool_call_frames == 2
+
+
 def test_done_literal_completes_stream():
     body = _assemble([
         ("delta", json.dumps({"delta": "hi"})),

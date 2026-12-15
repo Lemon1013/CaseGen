@@ -41,7 +41,14 @@ from app.services.task_events import append_event
 from app.services.task_locks import task_locks
 from app.services.task_state import transition
 from app.services.test_points import task_dimensions
-from app.services.retrieval_scope import SERVER_NAME_RE, read_weknora_evidence, write_scope
+from app.services.retrieval_scope import (
+    AllowedWikiSource,
+    SERVER_NAME_RE,
+    load_bound_mcp_sources,
+    normalize_uuid as _normalize_uuid,
+    read_weknora_evidence,
+    write_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,80 +78,15 @@ class RetrievalExecutionError(RuntimeError):
         super().__init__(message or f"Agent 知识检索未完成（{category}）")
 
 
-@dataclass(frozen=True)
-class AllowedWikiSource:
-    source_id: int
-    source_name: str
-    provider_type: str
-    external_project_id: str
-    external_project_name: str
-    weight: float = 1.0
-    mcp_server_name: str = "casegen_wiki"
-    top_k: int = 6
-
-
-def _normalize_uuid(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        return str(UUID(text))
-    except (ValueError, TypeError, AttributeError):
-        return ""
-
-
 def resolve_allowed_sources(
     session: Session,
     project_id: int | None,
 ) -> tuple[list[AllowedWikiSource], list[ProjectKnowledgeSource]]:
     """Return MCP-capable bound sources and remaining enabled sources."""
-    if project_id is None:
-        return [], []
-    rows = session.exec(
-        select(ProjectKnowledgeSource)
-        .where(
-            ProjectKnowledgeSource.project_id == int(project_id),
-            ProjectKnowledgeSource.enabled == True,  # noqa: E712
-        )
-        .order_by(
-            ProjectKnowledgeSource.priority.asc(),
-            ProjectKnowledgeSource.id.asc(),
-        )
-    ).all()
-    allowed: list[AllowedWikiSource] = []
-    others: list[ProjectKnowledgeSource] = []
-    for row in rows:
-        if row.provider_type not in {"llm_wiki_django", "weknora"}:
-            others.append(row)
-            continue
-        cfg = parse_json_dict(row.config_json)
-        ext_pid = _normalize_uuid(cfg.get("external_project_id"))
-        if not ext_pid:
-            others.append(row)
-            continue
-        server_name = str(cfg.get("mcp_server_name") or (
-            "weknora" if row.provider_type == "weknora" else "casegen_wiki"
-        )).strip()
-        if not SERVER_NAME_RE.fullmatch(server_name):
-            raise RetrievalExecutionError("source_configuration", "MCP 服务名称无效")
-        try:
-            raw_top_k = int(cfg.get("top_k") if cfg.get("top_k") is not None else 6)
-        except (TypeError, ValueError):
-            raw_top_k = 6
-        source_top_k = max(1, min(raw_top_k, 50))
-        allowed.append(
-            AllowedWikiSource(
-                source_id=int(row.id) if row.id is not None else 0,
-                source_name=str(row.name or "外部知识库"),
-                provider_type=str(row.provider_type),
-                external_project_id=ext_pid,
-                external_project_name=str(cfg.get("external_project_name") or ""),
-                weight=float(row.weight if row.weight is not None else 1.0),
-                mcp_server_name=server_name,
-                top_k=source_top_k,
-            )
-        )
-    return allowed, others
+    try:
+        return load_bound_mcp_sources(session, project_id, strict_server_name=True)
+    except ValueError as exc:
+        raise RetrievalExecutionError("source_configuration", str(exc)) from None
 
 
 # ---------------------------------------------------------------------------

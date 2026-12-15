@@ -435,6 +435,22 @@ _TOOL_NOTICE_WHITELIST: dict[str, str] = {
     "write": "正在处理…",
 }
 
+_MCP_KNOWLEDGE_TOOL_SUFFIXES = (
+    "__search_knowledge",
+    "__read_document",
+    "__wiki_search",
+    "__wiki_read_evidence",
+)
+
+
+def _tool_notice_for(tool_name: str) -> str:
+    notice = _TOOL_NOTICE_WHITELIST.get(tool_name)
+    if notice:
+        return notice
+    if tool_name.startswith("mcp__") and tool_name.endswith(_MCP_KNOWLEDGE_TOOL_SUFFIXES):
+        return "正在查阅知识库…"
+    return ""
+
 _TURN_CANCEL = frozenset({"cancelled", "canceled", "cancel", "aborted", "abort", "interrupted"})
 _TURN_ERROR = frozenset({"error", "failed", "failure", "timeout"})
 
@@ -607,7 +623,7 @@ def _iter_prompt_events(
             # whitelist (run_code, skill, session_search, ...).  The runner
             # uses it to fold preceding commentary into the thinking process;
             # only the fixed whitelist copy is ever attached as text.
-            notice = _TOOL_NOTICE_WHITELIST.get(tool_name) or ""
+            notice = _tool_notice_for(tool_name)
             yield AgentEvent(kind="tool_call", text=notice)
             continue
         if event == "tool_result":
