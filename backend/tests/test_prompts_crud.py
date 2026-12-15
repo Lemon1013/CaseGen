@@ -40,7 +40,7 @@ def test_get_update_prompt(tmp_app_data):
         if p["is_active"]
     ]
     assert any(prompt["id"] == pid for prompt in actives)
-    assert any(prompt["name"] == "default_generate" for prompt in actives)
+    assert any(prompt["name"] == "功能测试场景生成" for prompt in actives)
 
 
 def test_list_filter_by_type(tmp_app_data):

@@ -10,6 +10,16 @@ export type PromptType =
   | 'data_description_parse'
 
 export type PromptVisibility = 'system' | 'shared' | 'private'
+export type PromptCategory = 'functional' | 'non_functional'
+
+export const PROMPT_CATEGORY_OPTIONS: Array<{ value: PromptCategory; label: string }> = [
+  { value: 'functional', label: '功能' },
+  { value: 'non_functional', label: '非功能' },
+]
+
+export function promptCategoryLabel(category?: string | null): string {
+  return category === 'non_functional' ? '非功能' : '功能'
+}
 
 export interface PromptTemplate {
   id: number
@@ -21,6 +31,7 @@ export interface PromptTemplate {
   owner_user_id?: number | null
   owner_username?: string | null
   visibility: PromptVisibility
+  category?: PromptCategory | null
   can_edit?: boolean
   can_delete?: boolean
   can_fork?: boolean
@@ -34,6 +45,7 @@ export interface PromptCreate {
   content: string
   is_active?: boolean
   visibility?: PromptVisibility
+  category?: PromptCategory | null
 }
 
 export interface PromptUpdate {
@@ -41,6 +53,7 @@ export interface PromptUpdate {
   content?: string
   is_active?: boolean
   visibility?: PromptVisibility
+  category?: PromptCategory | null
 }
 
 export interface PromptForkBody {
@@ -48,10 +61,15 @@ export interface PromptForkBody {
   visibility?: 'private' | 'shared'
 }
 
-export function listPrompts(type?: string, visibility?: PromptVisibility) {
+export function listPrompts(
+  type?: string,
+  visibility?: PromptVisibility,
+  category?: PromptCategory,
+) {
   const params = new URLSearchParams()
   if (type) params.set('type', type)
   if (visibility) params.set('visibility', visibility)
+  if (category) params.set('category', category)
   const qs = params.toString()
   return api<PromptTemplate[]>(`/api/prompts${qs ? `?${qs}` : ''}`)
 }

@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict
 
 PromptVisibility = Literal["system", "shared", "private"]
 ForkVisibility = Literal["private", "shared"]
+PromptCategory = Literal["functional", "non_functional"]
 
 
 class PromptCreate(BaseModel):
@@ -13,6 +14,7 @@ class PromptCreate(BaseModel):
     content: str
     is_active: bool = True
     visibility: Optional[PromptVisibility] = None
+    category: Optional[PromptCategory] = None
 
 
 class PromptUpdate(BaseModel):
@@ -20,6 +22,7 @@ class PromptUpdate(BaseModel):
     content: Optional[str] = None
     is_active: Optional[bool] = None
     visibility: Optional[PromptVisibility] = None
+    category: Optional[PromptCategory] = None
 
 
 class PromptForkRequest(BaseModel):
@@ -39,6 +42,7 @@ class PromptOut(BaseModel):
     owner_user_id: Optional[int] = None
     owner_username: Optional[str] = None
     visibility: str = "system"
+    category: Optional[str] = None
     can_edit: bool = False
     can_delete: bool = False
     can_fork: bool = False

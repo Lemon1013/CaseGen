@@ -228,10 +228,8 @@ def test_seed_default_prompts_only_targets_system_visibility(tmp_app_data):
 
     assert priv_after is not None and priv_after.is_active is True and priv_after.visibility == "private"
     assert shared_after is not None and shared_after.is_active is True and shared_after.visibility == "shared"
-    assert len(sys_gen) == 1
-    assert sys_gen[0].name == "default_generate"
-    assert sys_gen[0].owner_user_id is None
-    assert sys_gen[0].visibility == "system"
+    assert {item.name for item in sys_gen} == {"功能测试场景生成", "非功能测试场景生成"}
+    assert all(item.owner_user_id is None and item.visibility == "system" for item in sys_gen)
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +383,9 @@ def test_ordinary_user_prompt_creation_and_visibility_rules(tmp_app_data, monkey
         for p in admin.get("/api/prompts", params={"type": "generate", "visibility": "system"}, headers=_origin()).json()
         if p["is_active"]
     ]
-    assert len(sys_gens) == 1
+    assert len(sys_gens) >= 1
+    for extra in sys_gens[1:]:
+        assert admin.delete(f"/api/prompts/{extra['id']}", headers=_origin()).status_code == 200
     assert admin.delete(f"/api/prompts/{sys_gens[0]['id']}", headers=_origin()).status_code == 409
 
 
@@ -713,7 +713,7 @@ def test_system_generate_prompt_permissions_for_ordinary_user(tmp_app_data, monk
 
     items = alice.get("/api/prompts", params={"type": "generate", "visibility": "system"}, headers=_origin()).json()
     assert len(items) >= 1
-    sys_prompt = next(p for p in items if p["name"] == "default_generate")
+    sys_prompt = next(p for p in items if p["name"] == "功能测试场景生成")
     assert sys_prompt["visibility"] == "system"
     assert sys_prompt["owner_user_id"] is None
     assert sys_prompt["owner_username"] is None
@@ -1321,7 +1321,13 @@ def test_prompt_api_hardening_engine_visibility_and_last_system_protection(tmp_a
         headers=_origin(),
     ).json()
     active_sys = [p for p in sys_gens if p["is_active"]]
-    assert len(active_sys) == 1
+    assert len(active_sys) >= 1
+    for extra in active_sys[1:]:
+        assert admin.put(
+            f"/api/prompts/{extra['id']}",
+            headers=_origin(),
+            json={"is_active": False},
+        ).status_code == 200
     only_sys_id = active_sys[0]["id"]
 
     assert admin.put(
@@ -1596,3 +1602,35 @@ def test_list_prompts_orders_active_before_inactive(tmp_app_data, monkeypatch):
     assert all(flag is True for flag in active_flags[:first_inactive_idx])
     assert all(flag is False for flag in active_flags[first_inactive_idx:])
 
+
+
+def test_shared_agent_config_never_exposes_private_templates(tmp_app_data, monkeypatch):
+    from app.services.agent_config import build_agent_instruction_prefix, resolve_agent_config
+
+    admin, project_id = _setup_auth_env(monkeypatch)
+    owner, _ = _create_user_and_login("agent_owner", project_id)
+    for path in ("/api/agent-configs", "/api/agent-configs/meta", "/api/agent-configs/effective"):
+        assert owner.get(path).status_code == 403
+    template = owner.post(
+        "/api/prompts", headers=_origin(),
+        json={"name": "owner-only", "type": "generate", "content": "personal text", "visibility": "private"},
+    ).json()
+    url = "/api/agent-configs"
+    payload = {"name": "agent", "module_key": "global", "prompt_template_id": template["id"]}
+    assert admin.post(url, headers=_origin(), json=payload).status_code == 404
+    prompt_url = f"/api/prompts/{template['id']}"
+    assert owner.put(prompt_url, headers=_origin(), json={"visibility": "shared"}).status_code == 200
+    created = admin.post(url, headers=_origin(), json=payload)
+    assert created.status_code == 201
+    with Session(get_engine()) as session:
+        before = resolve_agent_config(session)
+        assert "personal text" in build_agent_instruction_prefix(session, before)
+    assert owner.put(prompt_url, headers=_origin(), json={"visibility": "private"}).status_code == 200
+    config_url = f"{url}/{created.json()['id']}"
+    assert admin.put(config_url, headers=_origin(), json={"prompt_template_id": template["id"]}).status_code == 404
+    for row in (admin.get(url, params={"scope": "global"}).json()[0], admin.get(url + "/effective").json()):
+        assert row["prompt_template_id"] is None
+        assert row["prompt_template_name"] is None
+    with Session(get_engine()) as session:
+        assert build_agent_instruction_prefix(session, before) == ""
+        assert resolve_agent_config(session).prompt_template_id is None

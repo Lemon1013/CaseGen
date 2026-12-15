@@ -13,6 +13,7 @@ from app.services.knowledge_providers.base import (
     ProjectKnowledgeSearchResult,
     RemoteFileContent,
     RemoteFileItem,
+    SourceRetrievalStatus,
     SourceWarning,
     parse_json_dict,
     validate_safe_file_path,
@@ -22,7 +23,7 @@ from app.services.knowledge_providers.registry import get_provider
 logger = logging.getLogger(__name__)
 
 
-def _is_source_configured(source: ProjectKnowledgeSource) -> bool:
+def is_source_configured(source: ProjectKnowledgeSource) -> bool:
     try:
         provider = get_provider(source.provider_type)
     except KnowledgeProviderError:
@@ -31,6 +32,9 @@ def _is_source_configured(source: ProjectKnowledgeSource) -> bool:
         cfg = parse_json_dict(source.config_json)
         return bool(str(cfg.get("external_project_id") or "").strip())
     return True
+
+
+_is_source_configured = is_source_configured
 
 
 def _get_project_source(
@@ -44,24 +48,16 @@ def _get_project_source(
     return source
 
 
-def search_project_knowledge(
-    session: Session,
-    project_id: int,
+def search_knowledge_sources(
+    sources: list[ProjectKnowledgeSource],
     query: str,
     *,
+    project_id: int | None = None,
     top_k: int | None = None,
+    status_override: str | None = None,
 ) -> ProjectKnowledgeSearchResult:
-    """Aggregate and rank external knowledge hits across all enabled sources for a project."""
-    sources = session.exec(
-        select(ProjectKnowledgeSource)
-        .where(
-            ProjectKnowledgeSource.project_id == project_id,
-            ProjectKnowledgeSource.enabled == True,  # noqa: E712
-        )
-        .order_by(ProjectKnowledgeSource.priority.asc(), ProjectKnowledgeSource.id.asc())
-    ).all()
-
-    configured_sources = [source for source in sources if _is_source_configured(source)]
+    """Aggregate and rank external knowledge hits across the specified sources."""
+    configured_sources = [source for source in sources if is_source_configured(source)]
     if not configured_sources:
         return ProjectKnowledgeSearchResult(
             configured=False,
@@ -69,10 +65,13 @@ def search_project_knowledge(
             message="该项目未配置知识库，可联系管理员添加",
             hits=[],
             warnings=[],
+            source_statuses=[],
         )
 
     all_hits: list[KnowledgeHit] = []
     warnings: list[SourceWarning] = []
+    source_statuses: list[SourceRetrievalStatus] = []
+    succeeded_source_ids: set[int | None] = set()
     succeeded_count = 0
 
     for source in configured_sources:
@@ -80,13 +79,31 @@ def search_project_knowledge(
             provider = get_provider(source.provider_type)
             source_hits = provider.search(source, query, top_k=top_k)
             succeeded_count += 1
+            succeeded_source_ids.add(source.id)
             weight = float(source.weight if source.weight is not None else 1.0)
             for hit in source_hits:
                 hit.source_id = source.id
                 hit.source_name = source.name
                 hit.provider_type = source.provider_type
                 hit.weighted_score = float(hit.score) * weight
+                if not isinstance(hit.raw, dict):
+                    hit.raw = {}
+                hit.raw.setdefault("retrieval_mode", "provider_api")
                 all_hits.append(hit)
+            source_statuses.append(
+                SourceRetrievalStatus(
+                    source_id=source.id,
+                    source_name=source.name,
+                    provider_type=source.provider_type,
+                    mode="provider_api",
+                    status=(
+                        "fallback_api"
+                        if status_override == "fallback_api"
+                        else ("succeeded" if source_hits else "no_hits")
+                    ),
+                    hit_count=len(source_hits),
+                )
+            )
         except KnowledgeProviderError as exc:
             logger.warning(
                 "Knowledge source search warning (project=%s source_id=%s category=%s): %s",
@@ -103,6 +120,18 @@ def search_project_knowledge(
                     message=exc.message,
                 )
             )
+            source_statuses.append(
+                SourceRetrievalStatus(
+                    source_id=source.id,
+                    source_name=source.name,
+                    provider_type=source.provider_type,
+                    mode="provider_api",
+                    status="failed",
+                    hit_count=0,
+                    warning_category=exc.category,
+                    message=exc.message,
+                )
+            )
         except Exception:  # noqa: BLE001
             logger.exception(
                 "Unexpected error querying knowledge source (project=%s source_id=%s)",
@@ -114,6 +143,18 @@ def search_project_knowledge(
                     source_id=source.id,
                     source_name=source.name,
                     category="http_error",
+                    message="外部知识库检索失败",
+                )
+            )
+            source_statuses.append(
+                SourceRetrievalStatus(
+                    source_id=source.id,
+                    source_name=source.name,
+                    provider_type=source.provider_type,
+                    mode="provider_api",
+                    status="failed",
+                    hit_count=0,
+                    warning_category="http_error",
                     message="外部知识库检索失败",
                 )
             )
@@ -146,6 +187,15 @@ def search_project_knowledge(
         limit = max(source_limits, default=6)
     final_hits = deduped_hits[:limit]
 
+    final_counts: dict[int | None, int] = {}
+    for hit in final_hits:
+        final_counts[hit.source_id] = final_counts.get(hit.source_id, 0) + 1
+    for item in source_statuses:
+        if item.source_id in succeeded_source_ids:
+            item.hit_count = final_counts.get(item.source_id, 0)
+            if status_override != "fallback_api":
+                item.status = "succeeded" if item.hit_count > 0 else "no_hits"
+
     if final_hits:
         return ProjectKnowledgeSearchResult(
             configured=True,
@@ -153,6 +203,7 @@ def search_project_knowledge(
             message="",
             hits=final_hits,
             warnings=warnings,
+            source_statuses=source_statuses,
         )
     if succeeded_count == 0 and warnings:
         summary = "; ".join(f"{w.source_name}: {w.message}" for w in warnings)
@@ -162,6 +213,7 @@ def search_project_knowledge(
             message=summary,
             hits=[],
             warnings=warnings,
+            source_statuses=source_statuses,
         )
     return ProjectKnowledgeSearchResult(
         configured=True,
@@ -169,6 +221,31 @@ def search_project_knowledge(
         message="未检索到相关内容",
         hits=[],
         warnings=warnings,
+        source_statuses=source_statuses,
+    )
+
+
+def search_project_knowledge(
+    session: Session,
+    project_id: int,
+    query: str,
+    *,
+    top_k: int | None = None,
+) -> ProjectKnowledgeSearchResult:
+    """Aggregate and rank external knowledge hits across all enabled sources for a project."""
+    sources = session.exec(
+        select(ProjectKnowledgeSource)
+        .where(
+            ProjectKnowledgeSource.project_id == project_id,
+            ProjectKnowledgeSource.enabled == True,  # noqa: E712
+        )
+        .order_by(ProjectKnowledgeSource.priority.asc(), ProjectKnowledgeSource.id.asc())
+    ).all()
+    return search_knowledge_sources(
+        list(sources),
+        query,
+        project_id=project_id,
+        top_k=top_k,
     )
 
 

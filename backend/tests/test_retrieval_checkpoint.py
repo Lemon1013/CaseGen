@@ -3,14 +3,18 @@ import json
 import time
 
 import threading
+import pytest
 
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.db import get_engine
 from app.main import create_app
-from app.models.entities import CaseDraft, GenerationTask, TaskRetrievalCheckpoint
+from app.models.entities import CaseDraft, GenerationTask, TaskCitation, TaskRetrievalCheckpoint, TestPoint as PointRow, TestPointCitation as PointCitationRow
+from app.services.pipeline.context import _citations_for_point
+from app.services.task_citations import effective_citation_counts, effective_task_citations
+from app.services.test_points import validate_point_inputs
 from app.services.knowledge_providers import KnowledgeHit, ProjectKnowledgeSearchResult
 
 
@@ -77,7 +81,7 @@ def _retrieve_hits(*_args, **_kwargs):
     )
 
 
-def _install_point_chat(monkeypatch):
+def _install_point_chat(monkeypatch, messages=None):
     payload = json.dumps(
         {
             "test_points": [
@@ -93,8 +97,13 @@ def _install_point_chat(monkeypatch):
         },
         ensure_ascii=False,
     )
-    monkeypatch.setattr("app.api.tasks._TEST_POINTS_CHAT_FN", lambda **kwargs: payload)
-    monkeypatch.setattr("app.services.task_pipeline._TEST_POINTS_CHAT_FN", lambda **kwargs: payload)
+    def chat(**kwargs):
+        if messages is not None:
+            messages.append(kwargs["messages"])
+        return payload
+
+    monkeypatch.setattr("app.api.tasks._TEST_POINTS_CHAT_FN", chat)
+    monkeypatch.setattr("app.services.task_pipeline._TEST_POINTS_CHAT_FN", chat)
 
 
 def _confirm(
@@ -165,11 +174,33 @@ def test_retrieval_stops_before_chat_and_get_restores_checkpoint(tmp_app_data, m
     assert len(checkpoint.json()["candidate_citations"]) == 2
 
 
+def test_confirmation_exposes_full_frozen_evidence_instead_of_short_excerpt(tmp_app_data, monkeypatch):
+    client = TestClient(create_app())
+    task_id = _task(client, _model(client))
+    full_text = "规则背景。" * 600 + "3.3.1 关键条款位于完整命中片段尾部。"
+
+    def retrieve(*args, **kwargs):
+        result = _retrieve_hits()
+        result.hits[0].snippet = "规则背景摘要。"
+        result.hits[0].evidence_snippet = full_text
+        return result
+
+    monkeypatch.setattr("app.services.task_pipeline.search_project_knowledge", retrieve)
+    assert client.post(f"/api/tasks/{task_id}/generate?wait=1").json()["status"] == "awaiting_confirmation"
+    checkpoint = client.get(f"/api/tasks/{task_id}/retrieval-checkpoint").json()
+    citation = checkpoint["candidate_citations"][0]
+    assert len(citation["snippet"]) < len(citation["content_excerpt"]) < len(full_text)
+    assert citation["evidence_snippet"] == full_text
+    assert citation["evidence_snippet"].endswith("3.3.1 关键条款位于完整命中片段尾部。")
+
+
 def test_confirm_subset_and_supplemental_resumes_once_without_retrieve(tmp_app_data, monkeypatch):
     client = TestClient(create_app())
     model_id = _model(client)
     task_id = _task(client, model_id)
     calls = {"retrieve": 0, "chat": 0, "messages": []}
+    point_messages = []
+    _install_point_chat(monkeypatch, point_messages)
 
     def retrieve(*args, **kwargs):
         calls["retrieve"] += 1
@@ -186,7 +217,7 @@ def test_confirm_subset_and_supplemental_resumes_once_without_retrieve(tmp_app_d
     assert client.post(f"/api/tasks/{task_id}/generate").json()["status"] == "awaiting_confirmation"
     checkpoint = client.get(f"/api/tasks/{task_id}/retrieval-checkpoint").json()
     second_id = checkpoint["candidate_citations"][1]["id"]
-    response = _confirm(client, task_id, [second_id], "只关注 B 规则", monkeypatch)
+    response = _confirm(client, task_id, [second_id], "只关注 B 规则")
     assert response.status_code == 200
     assert response.json()["status"] == "generated", {
         "task": response.json(),
@@ -198,6 +229,74 @@ def test_confirm_subset_and_supplemental_resumes_once_without_retrieve(tmp_app_d
     assert "B 规则内容" in joined
     assert "A 规则内容" not in joined
     assert "只关注 B 规则" in joined
+    point_input = "\n".join(item["content"] for item in point_messages[0])
+    assert "B 规则内容" in point_input
+    assert "A 规则内容" not in point_input
+    assert "只关注 B 规则" in point_input
+
+    # Downstream displays use only selected citations; the candidate snapshot
+    # remains intact for audit and historical checkpoint inspection.
+    assert [item["id"] for item in client.get(f"/api/tasks/{task_id}/citations").json()] == [second_id]
+    assert client.get(f"/api/tasks/{task_id}").json()["citation_count"] == 1
+    assert next(item for item in client.get("/api/tasks").json() if item["id"] == task_id)["citation_count"] == 1
+    assert len(client.get(f"/api/tasks/{task_id}/retrieval-checkpoint").json()["candidate_citations"]) == 2
+    assert [item["citation_id"] for item in client.get(f"/api/tasks/{task_id}/coverage").json()["citations"]] == [second_id]
+
+    # Even stale point links must not expose deselected evidence in coverage
+    # or in a subsequent point-by-point generation attempt.
+    first_id = checkpoint["candidate_citations"][0]["id"]
+    with Session(get_engine()) as session:
+        point = session.exec(select(PointRow).where(PointRow.task_id == task_id)).first()
+        session.add(PointCitationRow(test_point_id=point.id, citation_id=first_id))
+        session.add(PointCitationRow(test_point_id=point.id, citation_id=second_id))
+        session.commit()
+        evidence = _citations_for_point(session, task_id, point)
+        assert "B 规则内容" in evidence
+        assert "A 规则内容" not in evidence
+        with pytest.raises(ValueError, match="未在检索确认中选用"):
+            validate_point_inputs(session, session.get(GenerationTask, task_id), [{
+                "stable_key": "TP-001", "title": "不能重新选入已排除引用", "verification_goal": "验证引用范围",
+                "dimension": "positive", "priority": "P1", "citation_ids": [first_id],
+            }])
+        assert len(session.exec(select(TaskCitation).where(TaskCitation.task_id == task_id)).all()) == 2
+    coverage = client.get(f"/api/tasks/{task_id}/coverage").json()
+    assert coverage["points"][0]["citation_ids"] == [second_id]
+
+
+def test_citation_selection_handles_empty_selection_and_new_attempt(tmp_app_data):
+    client = TestClient(create_app())
+    task_id = _task(client)
+    with Session(get_engine()) as session:
+        rows = [TaskCitation(task_id=task_id, citation_type="external", title=title, path=title) for title in ["A", "B"]]
+        session.add_all(rows)
+        session.commit()
+        ids = [row.id for row in rows]
+        # Legacy tasks with no checkpoint keep their saved references.
+        assert [row.id for row in effective_task_citations(session, task_id)] == ids
+        checkpoint = TaskRetrievalCheckpoint(
+            task_id=task_id, attempt=1, status="confirmed",
+            candidate_citation_ids_json=json.dumps(ids), selected_citation_ids_json="[]",
+        )
+        session.add(checkpoint)
+        session.commit()
+        assert effective_task_citations(session, task_id) == []
+        assert effective_citation_counts(session, [task_id]).get(task_id, 0) == 0
+        assert client.get(f"/api/tasks/{task_id}/citations").json() == []
+        assert client.get(f"/api/tasks/{task_id}").json()["citation_count"] == 0
+
+        # A new pending retrieval presents its candidates, rather than reusing
+        # the previous attempt's empty confirmed selection.
+        latest = TaskRetrievalCheckpoint(task_id=task_id, attempt=2, status="pending")
+        session.add(latest)
+        session.commit()
+        assert [row.id for row in effective_task_citations(session, task_id)] == ids
+        assert effective_citation_counts(session, [task_id]) == {task_id: 2}
+        latest.status = "confirmed"
+        latest.selected_citation_ids_json = json.dumps([ids[1]])
+        session.add(latest)
+        session.commit()
+        assert [row.id for row in effective_task_citations(session, task_id)] == [ids[1]]
+        assert effective_citation_counts(session, [task_id]) == {task_id: 1}
 
 
 def test_duplicate_titles_use_distinct_citation_identity(tmp_app_data, monkeypatch):

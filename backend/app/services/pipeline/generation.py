@@ -6,6 +6,7 @@ from typing import Optional
 
 from sqlmodel import Session
 
+from app import config
 from app.models.entities import (
     CaseDraft,
     GenerationTask,
@@ -24,12 +25,16 @@ from app.services.pipeline.common import (
     invoke_chat,
 )
 from app.services.pipeline.context import (
+    _all_task_citations_text,
     _append_supplemental_context,
+    _build_gap_fill_messages,
     _build_point_generate_messages,
     _citations_for_point,
+    _filter_and_normalize_gap_fill_chunk,
     _link_draft_to_test_points,
     _normalize_point_chunk_case_keys,
     _reference_cases_text,
+    _summarize_generated_chunk,
 )
 from app.services.task_events import append_event
 from app.services.task_stream import task_stream
@@ -100,6 +105,8 @@ def run_point_by_point_generation(
 
     total_points = len(confirmed_points)
     point_chunks: list[str] = []
+    generated_points = []
+    prior_scenario_summaries: list[str] = []
     seen_case_keys: set[str] = set()
     granularity = getattr(task, "generation_granularity", "standard") or "standard"
     used_lean_fallback = False
@@ -126,6 +133,7 @@ def run_point_by_point_generation(
             pt,
             fallback_citation_ids=confirmed_citation_ids,
         )
+        sibling_points = [p for p in confirmed_points if p.stable_key != pt.stable_key]
         pt_messages = _build_point_generate_messages(
             system_prompt,
             requirement,
@@ -135,6 +143,8 @@ def run_point_by_point_generation(
             granularity=granularity,
             citations_text=pt_citations,
             reference_cases_text=reference_cases_text,
+            other_points=sibling_points,
+            prior_scenario_summaries=prior_scenario_summaries,
         )
         _append_supplemental_context(pt_messages, supplemental_text)
 
@@ -179,6 +189,7 @@ def run_point_by_point_generation(
                 granularity=granularity,
                 citations_text=lean_citations,
                 reference_cases_text="",
+                other_points=sibling_points,
             )
             _append_supplemental_context(
                 lean_messages,
@@ -231,6 +242,10 @@ def run_point_by_point_generation(
                 str(chunk).strip(), pt, seen_case_keys
             )
             point_chunks.append(normalized_chunk)
+            generated_points.append(pt)
+            prior_scenario_summaries.extend(
+                _summarize_generated_chunk(normalized_chunk, pt)
+            )
             if idx < total_points and not stopped_after_call:
                 task_stream.delta(stream_task_id, "\n\n")
             append_event(
@@ -246,6 +261,42 @@ def run_point_by_point_generation(
             append_event(session, task.id, "generate", "检测到手动停止，中止后续生成")
             session.commit()
             return task
+
+    if point_chunks and config.ENABLE_GENERATION_GAP_FILL and granularity in {"standard", "detailed"}:
+        try:
+            evidence, labels = _all_task_citations_text(session, task.id)
+            if labels and not _generation_stopped(session, task):
+                max_cases = config.GENERATION_GAP_FILL_MAX_CASES
+                point_keys = {point.stable_key.upper() for point in confirmed_points}
+                messages = _build_gap_fill_messages(
+                    system_prompt, requirement, granularity, confirmed_points, evidence,
+                    [summary for chunk, point in zip(point_chunks, generated_points)
+                     for summary in _summarize_generated_chunk(chunk, point, include_links=True)],
+                    supplemental_text, max_cases=max_cases,
+                )
+                task_stream.status(
+                    stream_task_id, status="generating", message="正在执行全局覆盖核对与缺口补全…",
+                )
+                if not _generation_stopped(session, task):
+                    raw = invoke_chat(chat_fn, model=model, messages=messages, stage="generate", stream=False)
+                    if not _generation_stopped(session, task):
+                        gap_md, detail = _filter_and_normalize_gap_fill_chunk(
+                            raw, point_keys=point_keys, citation_labels=labels,
+                            seen_case_keys=seen_case_keys, max_cases=max_cases,
+                        )
+                        if gap_md:
+                            task_stream.delta(stream_task_id, "\n\n" + gap_md)
+                            point_chunks.append(gap_md)
+                        append_event(session, task.id, "generate", "模块级缺口补全核对完成", detail=detail)
+        except Exception as exc:
+            append_event(
+                session, task.id, "generate", "模块级缺口补全跳过（降级保留逐点结果）",
+                detail={
+                    "gap_fill_enabled": True, "gap_fill_status": "skipped_error",
+                    "gap_fill_added": 0, "gap_fill_case_keys": [], "gap_fill_dropped": {},
+                    "error": str(exc)[:500],
+                },
+            )
 
     content = "\n\n".join(point_chunks)
     if not content or not str(content).strip():

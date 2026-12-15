@@ -309,6 +309,106 @@ def _migrate_0005_checkpoint_coverage_metadata(engine: Engine) -> None:
             )
 
 
+def _migrate_0006_submitter_user_columns(engine: Engine) -> None:
+    """为 generation_tasks 和 test_cases 补齐提交用户字段及索引。"""
+    targets = ("generation_tasks", "test_cases")
+    with engine.begin() as conn:
+        for table_name in targets:
+            exists = conn.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name=:table_name"
+                ),
+                {"table_name": table_name},
+            ).first()
+            if exists is None:
+                continue
+            cols = {
+                str(row[1])
+                for row in conn.execute(text(f'PRAGMA table_info("{table_name}")')).fetchall()
+            }
+            if "created_by_user_id" not in cols:
+                conn.execute(
+                    text(
+                        f'ALTER TABLE "{table_name}" '
+                        'ADD COLUMN "created_by_user_id" INTEGER'
+                    )
+                )
+            if "created_by_username" not in cols:
+                conn.execute(
+                    text(
+                        f'ALTER TABLE "{table_name}" '
+                        'ADD COLUMN "created_by_username" VARCHAR'
+                    )
+                )
+            conn.execute(
+                text(
+                    f'CREATE INDEX IF NOT EXISTS "ix_{table_name}_created_by_user_id" '
+                    f'ON "{table_name}"("created_by_user_id")'
+                )
+            )
+            conn.execute(
+                text(
+                    f'CREATE INDEX IF NOT EXISTS "ix_{table_name}_created_by_username" '
+                    f'ON "{table_name}"("created_by_username")'
+                )
+            )
+
+
+def _migrate_0007_task_review_runs(engine: Engine) -> None:
+    """Add durable DSH review attempts without changing public review results."""
+    from app.models.entities import TaskReviewRun
+
+    TaskReviewRun.__table__.create(engine, checkfirst=True)
+
+
+def _migrate_0008_task_retrieval_runs(engine: Engine) -> None:
+    """Add durable DSH retrieval execution records and active-run ownership."""
+    from app.models.entities import TaskRetrievalRun
+
+    TaskRetrievalRun.__table__.create(engine, checkfirst=True)
+
+
+def _migrate_0009_prompt_category(engine: Engine) -> None:
+    """Add category column to prompt_templates and backfill generate prompt categories."""
+    with engine.begin() as conn:
+        cols = conn.execute(text("PRAGMA table_info(prompt_templates)")).fetchall()
+        if not cols:
+            return
+        existing_cols = {str(row[1]) for row in cols}
+        if "category" not in existing_cols:
+            conn.execute(
+                text("ALTER TABLE prompt_templates ADD COLUMN category VARCHAR")
+            )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_prompt_templates_category "
+                "ON prompt_templates(category)"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = 'non_functional' "
+                "WHERE type = 'generate' "
+                "AND (category IS NULL OR TRIM(category) = '') "
+                "AND (LOWER(name) LIKE '%nfr%' OR name LIKE '%非功能%')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = 'functional' "
+                "WHERE type = 'generate' "
+                "AND (category IS NULL OR TRIM(category) = '')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE prompt_templates SET category = NULL "
+                "WHERE type != 'generate' AND category IS NOT NULL"
+            )
+        )
+
+
 def _migrate_0006_delivery_versions_and_requirements(engine: Engine) -> None:
     """Add delivery_versions table and requirement management columns idempotently."""
     with engine.begin() as conn:
@@ -783,7 +883,9 @@ def _migrate_0009_requirement_source_blocks(engine: Engine) -> None:
             row[1]
             for row in conn.execute(text("PRAGMA table_info('requirements')")).fetchall()
         }
-        if "source_blocks_json" not in cols:
+        # Partial legacy Wiki databases may not have a requirements table.
+        # On first initialization create_all supplies the full schema.
+        if cols and "source_blocks_json" not in cols:
             conn.execute(
                 text(
                     "ALTER TABLE requirements "
@@ -989,6 +1091,8 @@ def _migrate_0012_dshhub_spaces(engine) -> None:
         )
 
 
+# Both histories shipped prefixes 0006–0009. Keep each full version key so
+# upgrading either database applies only the missing branch's migrations.
 VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
     ("0001_v2_refactor_baseline", "Record v2 refactor baseline", _noop_baseline_migration),
     (
@@ -1017,14 +1121,34 @@ VERSIONED_MIGRATIONS: tuple[MigrationEntry, ...] = (
         _migrate_0006_delivery_versions_and_requirements,
     ),
     (
+        "0006_submitter_user_columns",
+        "Add created_by_user_id and created_by_username to generation_tasks and test_cases",
+        _migrate_0006_submitter_user_columns,
+    ),
+    (
         "0007_req_monitor_platform_api",
         "Add req-monitor platform API columns, service_tokens and requirement_baselines",
         _migrate_0007_req_monitor_platform_api,
     ),
     (
+        "0007_task_review_runs",
+        "Add durable DSH review execution records and active-run ownership",
+        _migrate_0007_task_review_runs,
+    ),
+    (
         "0008_req_monitor_core_tables",
         "Create requirement monitor config, delivery, document, section, diff and snapshot tables",
         _migrate_0008_req_monitor_core_tables,
+    ),
+    (
+        "0008_task_retrieval_runs",
+        "Add durable DSH retrieval execution records and active-run ownership",
+        _migrate_0008_task_retrieval_runs,
+    ),
+    (
+        "0009_prompt_category",
+        "Add category column to prompt_templates and backfill generate prompt categories",
+        _migrate_0009_prompt_category,
     ),
     (
         "0009_requirement_source_blocks",

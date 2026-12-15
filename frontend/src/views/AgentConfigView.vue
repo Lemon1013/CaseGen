@@ -128,7 +128,7 @@ async function loadMetaAndPrompts() {
     listPrompts().catch(() => [] as PromptTemplate[]),
   ])
   meta.value = m
-  prompts.value = p
+  prompts.value = p.filter((tpl) => tpl.visibility !== 'private')
 }
 
 async function loadScopeData() {

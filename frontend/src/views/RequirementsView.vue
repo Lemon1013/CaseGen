@@ -145,7 +145,7 @@ function goDetail(row: RequirementItem) {
 function goGenerate(row: RequirementItem) {
   if (row.status === 'archived') return
   void router.push({
-    path: '/',
+    path: '/tasks/new',
     query: { ...baseProjectQuery(), requirement_id: String(row.id) },
   })
 }

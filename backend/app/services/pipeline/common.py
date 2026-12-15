@@ -29,10 +29,13 @@ ChatFn = Callable[..., Any]
 
 # Used when a primary generation call hits a flaky gateway (502, context limit, etc.).
 _LEAN_GENERATE_SYSTEM = (
-    "你是金融/交易所测试专家。根据需求、Wiki 与原文块输出中文测试用例 Markdown。"
-    "每条用例含：标题、优先级、类型、关联知识、条款号、前置条件、步骤、预期。"
-    "必须引用 Wiki 编号[1]与/或原文[S1]，并写明规则条款号（如 3.5.2）；"
-    "覆盖正常/边界/异常；不得编造未提供的规则；只输出用例 Markdown。"
+    "你是规则驱动的金融/交易所测试场景设计专家（不涉及具体测试数据）。"
+    "根据需求与提供的任务级外部知识证据输出中文测试场景 Markdown。"
+    "每条场景含：标题、优先级、类型、关联测试点、规则引用（使用上下文提供的任务级编号如 [E1]/[REQ]）、"
+    "前置状态、触发动作、预期业务结果、待确认项（选填）。"
+    "必须保留规则规定的时段、阈值、比较符号和状态流转；"
+    "严禁编造具体账号、证券代码、具体申报价格/数量值、PBU 编号或字段级报文断言；"
+    "覆盖正常/边界/异常；不得编造未提供的规则；只输出测试场景 Markdown。"
 )
 
 _STAGE_HOOK_ATTRS: dict[str, str] = {
@@ -40,6 +43,7 @@ _STAGE_HOOK_ATTRS: dict[str, str] = {
     "test_points": "_TEST_POINTS_CHAT_FN",
     "review": "_REVIEW_CHAT_FN",
     "optimize": "_OPTIMIZE_CHAT_FN",
+    "revise": "_REVISE_CHAT_FN",
 }
 
 
@@ -86,9 +90,16 @@ def _focus_tags(requirement: Requirement) -> list[str]:
 
 
 def _resolve_default_generate_prompt(session: Session) -> Optional[PromptTemplate]:
-    """Resolve default active generate prompt: system first, then shared; never private."""
+    """Resolve default active generate prompt: system first, then shared; never private.
+
+    Specialized bundled templates (e.g. ``default_generate_nfr``) stay active for
+    explicit per-task selection, but fall back behind ``default_generate`` and
+    custom system templates when a task omits ``prompt_template_id``.
+    """
+    from app.services.prompts_seed import EXTRA_BUNDLED_PROMPT_NAMES
+
     for vis in ("system", "shared"):
-        row = session.exec(
+        rows = session.exec(
             select(PromptTemplate)
             .where(
                 PromptTemplate.type == "generate",
@@ -96,9 +107,18 @@ def _resolve_default_generate_prompt(session: Session) -> Optional[PromptTemplat
                 PromptTemplate.is_active == True,  # noqa: E712
             )
             .order_by(col(PromptTemplate.updated_at).desc(), col(PromptTemplate.id).desc())
-        ).first()
-        if row is not None:
-            return row
+        ).all()
+        if rows:
+            primary = next(
+                (
+                    row
+                    for row in rows
+                    if row.category != "non_functional"
+                    and row.name not in EXTRA_BUNDLED_PROMPT_NAMES
+                ),
+                None,
+            )
+            return primary if primary is not None else rows[0]
     return None
 
 

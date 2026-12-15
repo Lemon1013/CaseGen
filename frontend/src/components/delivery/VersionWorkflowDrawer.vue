@@ -124,7 +124,7 @@ function reqTitle(reqId: number): string {
 function goGenerate(reqId: number) {
   emit('update:modelValue', false)
   void router.push({
-    path: '/',
+    path: '/tasks/new',
     query: { ...baseProjectQuery(), requirement_id: String(reqId) },
   })
 }

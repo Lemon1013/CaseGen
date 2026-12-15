@@ -32,6 +32,7 @@ from app.services import agent_gateway
 from app.services.agent_config import (
     BUILTIN_AGENT_MODULES,
     BUILTIN_MODULE_LABELS,
+    agent_prompt,
     parse_extra_config_json,
     parse_skills_json,
     resolve_agent_config,
@@ -89,7 +90,7 @@ def _to_out(
         if prompt_map is not None:
             tpl_name = prompt_map.get(row.prompt_template_id)
         else:
-            tpl = session.get(PromptTemplate, row.prompt_template_id)
+            tpl = agent_prompt(session, row.prompt_template_id)
             tpl_name = tpl.name if tpl is not None else None
 
     space_slug: Optional[str] = None
@@ -114,7 +115,7 @@ def _to_out(
         stall_timeout_sec=row.stall_timeout_sec,
         max_concurrent=row.max_concurrent,
         skills=parse_skills_json(row.skills_json),
-        prompt_template_id=row.prompt_template_id,
+        prompt_template_id=row.prompt_template_id if tpl_name is not None else None,
         prompt_template_name=tpl_name,
         system_prompt=row.system_prompt or "",
         extra_config=parse_extra_config_json(row.extra_config_json),
@@ -126,7 +127,8 @@ def _to_out(
 
 
 @router.get("/meta", response_model=AgentConfigMetaOut)
-def get_agent_config_meta() -> AgentConfigMetaOut:
+def get_agent_config_meta(request: Request) -> AgentConfigMetaOut:
+    require_admin(request)
     skills = [
         AgentSkillMeta(name=s.name, description=s.description, path=s.path)
         for s in list_skills()
@@ -149,10 +151,12 @@ def get_agent_config_meta() -> AgentConfigMetaOut:
 
 @router.get("/effective", response_model=EffectiveAgentConfigOut)
 def get_effective_agent_config(
+    request: Request,
     project_id: Optional[int] = Query(default=None, ge=1),
     module_key: str = Query(default="global", min_length=1, max_length=64),
     session: Session = Depends(get_session),
 ) -> EffectiveAgentConfigOut:
+    require_admin(request)
     clean_mod = _normalize_module_key(module_key)
     eff = resolve_agent_config(session, project_id=project_id, module_key=clean_mod)
     return EffectiveAgentConfigOut(
@@ -178,11 +182,13 @@ def get_effective_agent_config(
 
 @router.get("", response_model=List[AgentConfigOut])
 def list_agent_configs(
+    request: Request,
     scope: Literal["all", "global", "project"] = Query(default="all"),
     project_id: Optional[int] = Query(default=None, ge=1),
     module_key: Optional[str] = Query(default=None),
     session: Session = Depends(get_session),
 ) -> list[AgentConfigOut]:
+    require_admin(request)
     stmt = select(AgentConfig)
     if scope == "global":
         stmt = stmt.where(AgentConfig.project_id.is_(None))  # type: ignore[union-attr]
@@ -220,7 +226,7 @@ def list_agent_configs(
         {
             int(t.id): t.name
             for t in session.exec(select(PromptTemplate).where(col(PromptTemplate.id).in_(tids))).all()
-            if t.id is not None
+            if t.id is not None and t.visibility in {"system", "shared"}
         }
         if tids
         else {}
@@ -241,7 +247,7 @@ def create_agent_config(
         if session.get(Project, body.project_id) is None:
             raise HTTPException(status_code=404, detail="Project not found")
     if body.prompt_template_id is not None:
-        if session.get(PromptTemplate, body.prompt_template_id) is None:
+        if agent_prompt(session, body.prompt_template_id) is None:
             raise HTTPException(status_code=404, detail="Prompt template not found")
 
     # Uniqueness check on (project_id, module_key)
@@ -297,7 +303,7 @@ def update_agent_config(
 
     fields = body.model_fields_set
     if "prompt_template_id" in fields and body.prompt_template_id is not None:
-        if session.get(PromptTemplate, body.prompt_template_id) is None:
+        if agent_prompt(session, body.prompt_template_id) is None:
             raise HTTPException(status_code=404, detail="Prompt template not found")
 
     if "name" in fields and body.name is not None:

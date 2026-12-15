@@ -11,7 +11,7 @@
 | 需求编号 | 阶段 | 名称 | 核心能力与验收边界 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | `REQ-MON-001` | Phase 1 | 数据模型扩展与 `0007` 迁移 | 扩展 `delivery_versions`、`requirements`；新增 `service_tokens`、`requirement_baselines` 表；幂等 `0007_req_monitor_platform_api` 迁移 | 已完成 |
-| `REQ-MON-002` | Phase 1 | 服务账号 Token 认证与管理 | 项目级 `cg_sa_...` Token 签发/查看/吊销与 `Authorization: Bearer` 跨项目隔离认证 | 已完成 |
+| `REQ-MON-002` | Phase 1 | 服务账号 Token 认证与管理 | 项目级 `cg_sa_...` Token 签发/查看/吊销与 `Authorization: Bearer` 跨项目隔离认证。req_monitor 令牌限绑定项目的版本、需求和监控接口 | 已完成 |
 | `REQ-MON-003` | Phase 1 | 版本幂等创建与 `external_key` 查询 | `POST /api/versions` 按 `(project_id, external_key)` 幂等返回；支持按 `external_key`/`name` 精确查询 | 已完成 |
 | `REQ-MON-004` | Phase 1 | 版本需求 `batchUpsert` 与人工防覆盖 | `POST /api/versions/{id}/requirements:batchUpsert` 逐条容错同步并维护 `RequirementBaseline`；`skip_manual_edited` 保护人工编辑字段 | 已完成 |
 | `REQ-MON-005` | Phase 1 | 需求跨版本历史时间线与 Phase 1 前端 | `GET /api/requirements/{id}/timeline` 跨版本快照聚合；项目管理服务账号抽屉与需求时间线页签 | 已完成 |
@@ -62,4 +62,3 @@
 - **需求监控中心（`/req-monitor`）**：查看 `V1.0.0` 与 `V1.1.0` 流水线阶段耗时、解析日志、变更汇总统计，也可直接使用 `fixtures/blog_e2e_demo/` 下的压缩包演示手动上传触发。
 - **版本列表与版本详情（`/versions`、`/versions/:id`）**：查看 `V1.0.0`（已发布）、`V1.1.0`（测试中）、`V1.2.0`（手工规划）三版交付；进入 `V1.1.0` 详情页可体验「概览统计」「需求变更列表（覆盖 `modified`/`added`/`continued`/`continued_doc_changed`/`removed`）」「交付物预览」「文档章节双栏 Diff」「未关联变更（护眼深色配色与进度条、认证恢复码改造）」「下游流程与产物」。
 - **需求管理（`/requirements`）**：筛选版本、`feature`/`bugfix` 类型、变更分类、`AI待确认` 标签；点击引用出处跳转版本文档高亮；查看 `BLOG-101` 跨版本历史时间线及 `BLOG-101`/`BLOG-105`/`BLOG-106` 下游任务、评审分与用例明细。
-

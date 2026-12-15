@@ -18,6 +18,14 @@ REQ_MONITOR_MAX_ARCHIVE_FILES = max(10, int(os.getenv("REQ_MONITOR_MAX_ARCHIVE_F
 LLM_DEFAULT_TIMEOUT_SEC = int(os.getenv("LLM_DEFAULT_TIMEOUT_SEC", "180"))
 RETRIEVE_TOP_K = int(os.getenv("RETRIEVE_TOP_K", "6"))
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "18000"))
+ENABLE_GENERATION_GAP_FILL = os.getenv("ENABLE_GENERATION_GAP_FILL", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+GENERATION_GAP_FILL_MAX_CASES = max(1, min(8, int(os.getenv("GENERATION_GAP_FILL_MAX_CASES", "2"))))
+ENABLE_TEST_POINT_SELF_CHECK = os.getenv("ENABLE_TEST_POINT_SELF_CHECK", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+TEST_POINT_SELF_CHECK_MAX_ADDED = max(1, min(8, int(os.getenv("TEST_POINT_SELF_CHECK_MAX_ADDED", "2"))))
 FINAL_SCORE_THRESHOLD = int(os.getenv("FINAL_SCORE_THRESHOLD", "80"))
 TASK_MAX_CONCURRENT = max(1, int(os.getenv("TASK_MAX_CONCURRENT", "4")))
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -85,6 +93,28 @@ AGENT_SKILLS_DIR = os.getenv("AGENT_SKILLS_DIR", ".agents/skills").strip()
 # DSH agent preset id used when CaseGen creates a DSH session. Empty keeps the
 # deployment default; set it to the installed CaseGen preset id to force it.
 AGENT_PRESET = os.getenv("AGENT_PRESET", "").strip()
+
+# Pipeline review execution is independent of the chat preset/model selection.
+REVIEW_EXECUTOR = os.getenv("REVIEW_EXECUTOR", "llm").strip().lower()
+REVIEW_AGENT_PRESET = os.getenv("REVIEW_AGENT_PRESET", "casegen-review").strip()
+REVIEW_AGENT_MODEL = os.getenv("REVIEW_AGENT_MODEL", "").strip()
+REVIEW_AGENT_TIMEOUT_SEC = max(1, int(os.getenv("REVIEW_AGENT_TIMEOUT_SEC", "1200")))
+
+# Pipeline knowledge retrieval execution: standard keeps single-round direct search;
+# dsh delegates multi-round decomposition, section reading and denoising to DSH.
+RETRIEVAL_EXECUTOR = os.getenv("RETRIEVAL_EXECUTOR", "standard").strip().lower()
+RETRIEVAL_AGENT_PRESET = os.getenv("RETRIEVAL_AGENT_PRESET", "casegen-retrieval").strip()
+RETRIEVAL_AGENT_MODEL = os.getenv("RETRIEVAL_AGENT_MODEL", "").strip()
+RETRIEVAL_AGENT_TIMEOUT_SEC = max(1, int(os.getenv("RETRIEVAL_AGENT_TIMEOUT_SEC", "300")))
+RETRIEVAL_AGENT_MAX_TOOL_CALLS = max(1, int(os.getenv("RETRIEVAL_AGENT_MAX_TOOL_CALLS", "24")))
+RETRIEVAL_AGENT_MAX_CITATIONS = max(1, int(os.getenv("RETRIEVAL_AGENT_MAX_CITATIONS", "15")))
+RETRIEVAL_AGENT_FALLBACK_TO_STANDARD = (
+    os.getenv("RETRIEVAL_AGENT_FALLBACK_TO_STANDARD", "false").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+# Optional direct MCP endpoint/token for backend evidence verification.
+WIKI_MCP_URL = os.getenv("WIKI_MCP_URL", "").strip()
+WIKI_MCP_TOKEN = os.getenv("WIKI_MCP_TOKEN", "").strip()
 
 
 def agent_workspace_root() -> Path:

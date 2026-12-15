@@ -35,6 +35,14 @@ BUILTIN_AGENT_MODULES: tuple[dict[str, str], ...] = (
 BUILTIN_MODULE_LABELS: dict[str, str] = {m["key"]: m["label"] for m in BUILTIN_AGENT_MODULES}
 
 
+def agent_prompt(session: Session, template_id: int) -> PromptTemplate | None:
+    """Shared agent configurations must never distribute a user's private prompt."""
+    template = session.get(PromptTemplate, template_id)
+    if template is None or template.visibility not in {"system", "shared"}:
+        return None
+    return template
+
+
 def parse_skills_json(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -198,9 +206,11 @@ def resolve_agent_config(
                 _apply_layer(eff, proj_mod, layer_label="project_module")
 
     if eff.prompt_template_id is not None:
-        tpl = session.get(PromptTemplate, eff.prompt_template_id)
+        tpl = agent_prompt(session, eff.prompt_template_id)
         if tpl is not None:
             eff.prompt_template_name = tpl.name
+        else:
+            eff.prompt_template_id = None
 
     return eff
 
@@ -216,7 +226,7 @@ def build_agent_instruction_prefix(
 
     # 1. Bound PromptTemplate content
     if effective.prompt_template_id is not None:
-        tpl = session.get(PromptTemplate, effective.prompt_template_id)
+        tpl = agent_prompt(session, effective.prompt_template_id)
         if tpl is not None and (tpl.content or "").strip():
             parts.append(f"[Agent 提示词模板 · {tpl.name}]\n{tpl.content.strip()}")
 

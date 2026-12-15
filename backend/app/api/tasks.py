@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -42,6 +43,7 @@ from app.schemas.tasks import (
     FinalizeTaskBody,
     PromptRevisionOut,
     ReviewResultOut,
+    ReviseFromReviewBody,
     TaskCitationOut,
     TaskCreate,
     TaskEventOut,
@@ -59,7 +61,13 @@ from app.schemas.tasks import (
     TestPointInput,
     TestPointOut,
 )
-from app.services.permissions import Identity, current_user
+from app.services.permissions import (
+    Identity,
+    current_user,
+    load_user_profiles,
+    request_user_identity,
+    resolve_submitter_info,
+)
 from app.services.prompt_permissions import can_view_prompt
 from app.services.task_events import append_event
 from app.services.task_jobs import (
@@ -67,6 +75,7 @@ from app.services.task_jobs import (
     job_optimize_prompt,
     job_regenerate,
     job_review,
+    job_revise_from_review,
 )
 from app.services.task_locks import task_locks
 from app.services.task_pipeline import (
@@ -76,11 +85,14 @@ from app.services.task_pipeline import (
     run_optimize_prompt,
     run_regenerate,
     run_review,
+    run_revise_from_review,
     _resolve_model,
     _fail_task,
 )
+from app.services.pipeline.revise import resolve_review_selection
 from app.services.coverage import build_coverage
 from app.services.delivery_trace import dump_links_json
+from app.services.task_citations import effective_citation_counts, effective_task_citations
 from app.services.case_management import (
     CaseKeyConflictError,
     aggregate_draft_cases_by_points,
@@ -114,6 +126,7 @@ _GENERATE_CHAT_FN = None
 _TEST_POINTS_CHAT_FN = None
 _REVIEW_CHAT_FN = None
 _OPTIMIZE_CHAT_FN = None
+_REVISE_CHAT_FN = None
 _REQUIREMENT_OPTIMIZE_CHAT_FN = None
 
 # Statuses that mean a long-running job is already in flight
@@ -124,6 +137,7 @@ _BUSY = frozenset(
         "generating",
         "reviewing",
         "optimizing",
+        "revising",
         "regenerating",
     }
 )
@@ -170,6 +184,8 @@ def _start_live_generate_stream(task: GenerationTask, message: str) -> None:
 
 def _chat_for(stage: str = "generate"):
     """Resolve chat hook for a pipeline stage."""
+    if stage == "revise" and _REVISE_CHAT_FN is not None:
+        return _REVISE_CHAT_FN
     if stage == "review" and _REVIEW_CHAT_FN is not None:
         return _REVIEW_CHAT_FN
     if stage == "optimize" and _OPTIMIZE_CHAT_FN is not None:
@@ -244,8 +260,7 @@ def _latest_review_row(session: Session, task_id: int) -> Optional[ReviewResult]
 
 
 def _citation_count(session: Session, task_id: int) -> int:
-    rows = session.exec(select(TaskCitation).where(TaskCitation.task_id == task_id)).all()
-    return len(rows)
+    return len(effective_task_citations(session, task_id))
 
 
 def _json_string_list(value: str | None) -> list[str]:
@@ -270,6 +285,7 @@ def _task_citation_out(
     available: bool = True,
     legacy: bool = False,
     legacy_reason: str | None = None,
+    evidence_snippet: str = "",
 ) -> TaskCitationOut:
     return TaskCitationOut(
         id=row.id,
@@ -281,6 +297,7 @@ def _task_citation_out(
         citation_type=getattr(row, "citation_type", "external") or "external",
         source_chunk_id=getattr(row, "source_chunk_id", None),
         content_excerpt=getattr(row, "content_excerpt", "") or "",
+        evidence_snippet=evidence_snippet or getattr(row, "content_excerpt", "") or row.snippet or "",
         clause_ids=_json_string_list(getattr(row, "clause_ids_json", "[]")),
         anchor_clause=getattr(row, "anchor_clause", None),
         knowledge_source_id=getattr(row, "knowledge_source_id", None),
@@ -297,15 +314,27 @@ def _checkpoint_out(session: Session, checkpoint: TaskRetrievalCheckpoint) -> Re
     selected = [int(x) for x in json.loads(checkpoint.selected_citation_ids_json or "[]")]
     candidates = [int(x) for x in json.loads(checkpoint.candidate_citation_ids_json or "[]")]
     rows = session.exec(select(TaskCitation).where(TaskCitation.id.in_(candidates)).order_by(col(TaskCitation.id))).all()
-    available = {row.id: _task_citation_out(row) for row in rows}
     try:
         snapshot = json.loads(checkpoint.retrieval_json or "{}")
     except json.JSONDecodeError:
         snapshot = {}
     if not isinstance(snapshot, dict):
         snapshot = {}
+    context = snapshot.get("context") or {}
+    snapshot_citations = context.get("citations", []) if isinstance(context, dict) else []
+    evidence_by_id = {
+        item.get("task_citation_id"): item.get("evidence_snippet")
+        for item in snapshot_citations
+        if isinstance(item, dict) and isinstance(item.get("evidence_snippet"), str)
+    }
+    available = {
+        row.id: _task_citation_out(row, evidence_snippet=evidence_by_id.get(row.id) or "")
+        for row in rows
+    }
     raw_warnings = snapshot.get("source_warnings")
     warnings = [item for item in raw_warnings if isinstance(item, dict)] if isinstance(raw_warnings, list) else []
+    raw_statuses = snapshot.get("source_statuses")
+    source_statuses = [item for item in raw_statuses if isinstance(item, dict)] if isinstance(raw_statuses, list) else []
     return RetrievalCheckpointOut(
         id=checkpoint.id, task_id=checkpoint.task_id, attempt=checkpoint.attempt,
         version=checkpoint.version, status=checkpoint.status, query=checkpoint.query,
@@ -317,6 +346,7 @@ def _checkpoint_out(session: Session, checkpoint: TaskRetrievalCheckpoint) -> Re
         knowledge_status=str(snapshot.get("knowledge_status") or "ready"),
         knowledge_message=str(snapshot.get("knowledge_message") or ""),
         source_warnings=warnings,
+        source_statuses=source_statuses,
     )
 
 
@@ -502,6 +532,12 @@ def to_task_out(
         )
         else None
     )
+    user_profiles = load_user_profiles(session, [task.created_by_user_id])
+    created_by_username, created_by_display_name = resolve_submitter_info(
+        task.created_by_user_id,
+        task.created_by_username,
+        user_profiles,
+    )
 
     version_row = (
         session.get(DeliveryVersion, requirement.version_id)
@@ -541,6 +577,9 @@ def to_task_out(
         test_dimensions=task_dimensions(task),
         reference_case_count=reference_count,
         test_point_count=test_point_count,
+        created_by_user_id=task.created_by_user_id,
+        created_by_username=created_by_username,
+        created_by_display_name=created_by_display_name,
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
@@ -609,18 +648,7 @@ def _batch_to_task_out(
         if candidate is not None and candidate.status in SPACE_STATUSES:
             default_space = candidate
 
-    citation_counts: dict[int, int] = (
-        {
-            int(tid): int(cnt)
-            for tid, cnt in session.exec(
-                select(TaskCitation.task_id, func.count(TaskCitation.id))
-                .where(TaskCitation.task_id.in_(task_ids))
-                .group_by(TaskCitation.task_id)
-            ).all()
-        }
-        if task_ids
-        else {}
-    )
+    citation_counts = effective_citation_counts(session, task_ids)
 
     latest_draft_map: dict[int, CaseDraft] = {}
     if task_ids:
@@ -728,6 +756,8 @@ def _batch_to_task_out(
             row = prompt_rows.get(pid)
             prompt_visibility[pid] = True if row is None else can_view_prompt(row, user)
 
+    user_profiles = load_user_profiles(session, [t.created_by_user_id for t in tasks])
+
     results: list[TaskOut] = []
     for task in tasks:
         tid = int(task.id or 0)
@@ -750,6 +780,11 @@ def _batch_to_task_out(
                 or prompt_visibility.get(int(task.prompt_template_id), True)
             )
             else None
+        )
+        created_by_username, created_by_display_name = resolve_submitter_info(
+            task.created_by_user_id,
+            task.created_by_username,
+            user_profiles,
         )
         results.append(
             TaskOut(
@@ -788,6 +823,9 @@ def _batch_to_task_out(
                 test_dimensions=task_dimensions(task),
                 reference_case_count=ref_counts.get(tid, 0),
                 test_point_count=test_point_counts.get(tid, 0),
+                created_by_user_id=task.created_by_user_id,
+                created_by_username=created_by_username,
+                created_by_display_name=created_by_display_name,
                 created_at=task.created_at,
                 updated_at=task.updated_at,
             )
@@ -970,6 +1008,7 @@ def create_task(
         session.commit()
         session.refresh(requirement)
 
+    created_by_user_id, created_by_username = request_user_identity(request)
     task = GenerationTask(
         requirement_id=requirement.id,
         project_id=project_id,
@@ -979,6 +1018,8 @@ def create_task(
         prompt_template_id=body.prompt_template_id,
         generation_granularity=body.generation_granularity,
         test_dimensions_json=json.dumps(dimensions, ensure_ascii=False),
+        created_by_user_id=created_by_user_id,
+        created_by_username=created_by_username,
     )
     session.add(task)
     session.commit()
@@ -1485,40 +1526,59 @@ def _stop_task_locked(
     *,
     user: Identity | None = None,
 ) -> TaskOut:
+    from app.services.retrieval_agent import cancel_retrieval_sessions, stop_active_retrieval
+
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.status != "generating":
+    if task.status not in {"generating", "retrieving"}:
         raise HTTPException(status_code=409, detail="仅生成中的任务可以停止")
 
-    # ``failed`` has no outgoing edge to ``generated``: the still-running
-    # worker polls the row between LLM calls (see task_pipeline) and exits
-    # cooperatively instead of overwriting this terminal state.
+    was_retrieving = task.status == "retrieving"
+    retrieval_cancel_ids = stop_active_retrieval(session, task_id) if was_retrieving else []
+    stop_msg = "已手动停止检索" if was_retrieving else "已手动停止生成"
+
+    # ``failed`` has no outgoing edge to ``generated``/``awaiting_confirmation``:
+    # the still-running worker polls the row and exits cooperatively instead of
+    # overwriting this terminal state.
     task.status = transition(task.status, "failed")
-    task.error_message = "已手动停止生成"
+    task.error_message = stop_msg
     task.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     session.add(task)
-    append_event(session, task.id, "generate", "用户手动停止生成")
-    checkpoint = session.exec(
-        select(TaskTestPointCheckpoint)
-        .where(TaskTestPointCheckpoint.task_id == task_id)
-        .where(TaskTestPointCheckpoint.status == "confirmed")
-        .order_by(col(TaskTestPointCheckpoint.attempt).desc())
-    ).first()
-    if checkpoint is not None:
-        # Release the lease: resume_status="stopped" is neither claimed|running
-        # (so recovery no longer treats it as a fresh claim) nor one of the
-        # reclaimable states (NULL/stale claim/completed), and the failed task
-        # is never selected by recover_generation_jobs anyway.  The token is
-        # kept for traceability; recovery would re-issue a fresh token first.
-        checkpoint.resume_status = "stopped"
-        checkpoint.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        session.add(checkpoint)
+    append_event(
+        session,
+        task.id,
+        "retrieve" if was_retrieving else "generate",
+        "用户手动停止检索" if was_retrieving else "用户手动停止生成",
+    )
+    if not was_retrieving:
+        checkpoint = session.exec(
+            select(TaskTestPointCheckpoint)
+            .where(TaskTestPointCheckpoint.task_id == task_id)
+            .where(TaskTestPointCheckpoint.status == "confirmed")
+            .order_by(col(TaskTestPointCheckpoint.attempt).desc())
+        ).first()
+        if checkpoint is not None:
+            # Release the lease: resume_status="stopped" is neither claimed|running
+            # (so recovery no longer treats it as a fresh claim) nor one of the
+            # reclaimable states (NULL/stale claim/completed), and the failed task
+            # is never selected by recover_generation_jobs anyway.  The token is
+            # kept for traceability; recovery would re-issue a fresh token first.
+            checkpoint.resume_status = "stopped"
+            checkpoint.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.add(checkpoint)
     session.commit()
     session.refresh(task)
+    if retrieval_cancel_ids:
+        threading.Thread(
+            target=cancel_retrieval_sessions,
+            args=(retrieval_cancel_ids,),
+            name="retrieval-stop-cancel",
+            daemon=True,
+        ).start()
     # Publish post-commit so the SSE terminal event agrees with durable state
     # (same ordering as _fail_task in the pipeline).
-    task_stream.fail(task_id, message="已手动停止生成")
+    task_stream.fail(task_id, message=stop_msg)
     return to_task_out(session, task, user=user)
 
 
@@ -1531,6 +1591,10 @@ def delete_task(task_id: int, session: Session = Depends(get_session)) -> dict:
 
 
 def _delete_task_locked(task_id: int, session: Session) -> dict:
+    from app.models.entities import TaskRetrievalRun, TaskReviewRun
+    from app.services.retrieval_agent import cleanup_retrieval_runs
+    from app.services.review_agent import cleanup_review_runs
+
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -1539,6 +1603,22 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
         # SQLite id reuse while a queued/running job could still act on it.
         raise HTTPException(status_code=409, detail="Cannot delete a task while it is running")
 
+    review_runs = session.exec(select(TaskReviewRun).where(TaskReviewRun.task_id == task_id)).all()
+    review_cleanup = [
+        {"id": run.id, "session_id": run.dsh_session_id, "workspace_id": run.dsh_workspace_id}
+        for run in review_runs
+    ]
+    for run in review_runs:
+        session.delete(run)
+    retrieval_runs = session.exec(
+        select(TaskRetrievalRun).where(TaskRetrievalRun.task_id == task_id)
+    ).all()
+    retrieval_cleanup = [
+        {"id": run.id, "session_id": run.dsh_session_id, "workspace_id": run.dsh_workspace_id}
+        for run in retrieval_runs
+    ]
+    for run in retrieval_runs:
+        session.delete(run)
     stream_snapshot = task_stream.snapshot(task_id)
     expected_stream_id = (
         int(stream_snapshot["stream_id"])
@@ -1578,6 +1658,8 @@ def _delete_task_locked(task_id: int, session: Session) -> dict:
 
     session.delete(task)
     session.commit()
+    cleanup_review_runs(review_cleanup)
+    cleanup_retrieval_runs(retrieval_cleanup)
     if expected_stream_id is not None:
         task_stream.fail_if_active(
             task_id,
@@ -1654,9 +1736,9 @@ def _generate_task_locked(
         return to_task_out(session, task, user=user)
 
     task = _begin_status(
-        session, task, "retrieving", "retrieve", "后台开始检索 Wiki / 原文"
+        session, task, "retrieving", "retrieve", "后台开始检索外部知识库"
     )
-    _start_live_generate_stream(task, "后台开始检索 Wiki / 原文")
+    _start_live_generate_stream(task, "后台开始检索外部知识库")
     background_tasks.add_task(job_generate, task_id, auto_review)
     return to_task_out(session, task, user=user)
 
@@ -1762,6 +1844,43 @@ def _optimize_prompt_task_locked(
     return to_task_out(session, task, user=user)
 
 
+@router.post("/{task_id}/revise-from-review", response_model=TaskOut)
+def revise_from_review_task(
+    task_id: int,
+    body: ReviseFromReviewBody,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    session: Session = Depends(get_session),
+    wait: bool = Query(False),
+) -> TaskOut:
+    with task_locks.hold(task_id):
+        session.expire_all()
+        task = session.get(GenerationTask, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        _ensure_task_prompt_accessible(session, task, request)
+        user = _request_user(request)
+        if task.status in _BUSY:
+            return to_task_out(session, task, user=user)
+        if task.status not in {"reviewed", "failed"} or task.finalized_draft_id is not None:
+            raise HTTPException(status_code=400, detail="当前任务状态无法按评审修订")
+
+        selection = body.model_dump()
+        try:
+            review, _, _, _ = resolve_review_selection(session, task_id, **selection)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        selection["review_id"] = review.id
+        if _force_sync("revise", wait):
+            task = run_revise_from_review(session, task_id, chat_fn=_chat_for("revise"), **selection)
+        else:
+            task = _begin_status(session, task, "revising", "revise", "后台开始定向修订草稿")
+            background_tasks.add_task(
+                job_revise_from_review, task_id, expected_updated_at=task.updated_at, **selection
+            )
+        return to_task_out(session, task, user=user)
+
+
 @router.post("/{task_id}/apply-prompt", response_model=TaskOut)
 def apply_prompt_task(
     task_id: int,
@@ -1786,6 +1905,8 @@ def _apply_prompt_task_locked(
         raise HTTPException(status_code=404, detail="Task not found")
     _ensure_task_prompt_accessible(session, task, request)
     user = _request_user(request)
+    if task.status == "revising":
+        raise HTTPException(status_code=409, detail="定向修订期间无法应用新版 Prompt")
     revision_row = session.get(PromptRevision, body.revision_id)
     if (
         revision_row is not None
@@ -1925,6 +2046,11 @@ def _finalize_task_locked(
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
+    operator_user_id = (
+        int(user.id)
+        if user is not None and getattr(user, "id", None) is not None
+        else None
+    )
     try:
         task = finalize_task(
             session,
@@ -1932,6 +2058,7 @@ def _finalize_task_locked(
             draft_id=body.draft_id if body else None,
             overwrite_existing=body.overwrite_existing if body else False,
             operator=operator,
+            operator_user_id=operator_user_id,
         )
     except CaseKeyConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1989,11 +2116,7 @@ def list_citations(
     task = session.get(GenerationTask, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    rows = session.exec(
-        select(TaskCitation)
-        .where(TaskCitation.task_id == task_id)
-        .order_by(col(TaskCitation.id).asc())
-    ).all()
+    rows = effective_task_citations(session, task_id)
     out: list[TaskCitationOut] = []
     for r in rows:
         citation_type = getattr(r, "citation_type", None) or "wiki"

@@ -50,6 +50,9 @@ export interface TaskItem {
   test_dimensions: string[]
   reference_case_count: number
   test_point_count: number
+  created_by_user_id?: number | null
+  created_by_username?: string | null
+  created_by_display_name?: string | null
   created_at: string
   updated_at: string
 }
@@ -88,6 +91,9 @@ export interface DraftCaseItem {
   type: string
   verification_goal: string
   preconditions: string
+  trigger_action?: string
+  expected_result?: string
+  citation_ids?: string[]
   test_data: string
   steps: DraftCaseStep[]
   pending_items: string[]
@@ -174,6 +180,17 @@ export interface RetrievalSourceWarning {
   message: string
 }
 
+export interface RetrievalSourceStatus {
+  source_id?: number | null
+  source_name: string
+  provider_type?: string
+  mode: 'agent_mcp' | 'provider_api'
+  status: 'succeeded' | 'no_hits' | 'failed' | 'fallback_api'
+  hit_count: number
+  warning_category?: string
+  message?: string
+}
+
 export type RetrievalKnowledgeStatus = 'ready' | 'not_configured' | 'no_hits' | 'source_error'
 
 export interface RetrievalCheckpoint {
@@ -192,6 +209,7 @@ export interface RetrievalCheckpoint {
   knowledge_status?: RetrievalKnowledgeStatus
   knowledge_message?: string
   source_warnings?: RetrievalSourceWarning[]
+  source_statuses?: RetrievalSourceStatus[]
   conflict_groups?: KnowledgeConflict[]
 }
 
@@ -296,6 +314,7 @@ export const IN_PROGRESS_STATUSES = new Set([
   'generating',
   'reviewing',
   'optimizing',
+  'revising',
   'regenerating',
   'generating_test_points',
 ])
@@ -360,6 +379,20 @@ export function reviewTask(id: number) {
 
 export function optimizePromptTask(id: number) {
   return api<TaskItem>(`/api/tasks/${id}/optimize-prompt`, { method: 'POST' })
+}
+
+export interface ReviseFromReviewRequest {
+  review_id?: number
+  selected_issue_indices?: number[]
+  selected_missing_indices?: number[]
+  extra_instruction?: string
+}
+
+export function reviseFromReviewTask(id: number, body: ReviseFromReviewRequest, projectId?: number | null) {
+  return api<TaskItem>(`/api/tasks/${id}/revise-from-review${_projectQuery(projectId)}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
 }
 
 export function regenerateTask(id: number) {

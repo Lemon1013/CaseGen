@@ -298,7 +298,7 @@ async function exportVersionCases() {
 
 function goReqGenerate(reqId: number) {
   void router.push({
-    path: '/',
+    path: '/tasks/new',
     query: { ...baseProjectQuery(), requirement_id: String(reqId) },
   })
 }

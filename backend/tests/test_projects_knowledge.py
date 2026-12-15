@@ -279,6 +279,21 @@ def test_empty_project_delete_removes_private_space_cleanly(tmp_app_data):
         assert session.get(WikiSpace, project["default_wiki_space_id"]) is None
 
 
+def test_project_delete_protects_agent_config_and_member_roster(tmp_app_data):
+    from app.models.agent_config import AgentConfig
+    from app.models.im import ProjectMember
+
+    client = TestClient(create_app())
+    for model, slug in ((AgentConfig, "agent-config"), (ProjectMember, "roster")):
+        project = client.post("/api/projects", json={"name": slug, "slug": slug}).json()
+        with Session(get_engine()) as session:
+            session.add(model(project_id=project["id"], name=slug))
+            session.commit()
+        response = client.delete(f"/api/projects/{project['id']}")
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Project contains business data"
+
+
 def test_project_delete_and_archive_safety_guards(tmp_app_data):
     client = TestClient(create_app())
     default = next(item for item in client.get("/api/projects").json() if item["slug"] == "default")
@@ -330,7 +345,21 @@ def test_project_out_counts_configured_knowledge_sources(tmp_app_data):
                     name="已启用且配置Scope",
                     provider_type="llm_wiki_django",
                     base_url="http://127.0.0.1:8091",
-                    config_json=json.dumps({"external_project_id": "proj-1"}),
+                    config_json=json.dumps(
+                        {"external_project_id": "proj-1", "external_project_name": "交易规则"}
+                    ),
+                    priority=20,
+                    enabled=True,
+                ),
+                ProjectKnowledgeSource(
+                    project_id=project["id"],
+                    name="更高优先级知识库",
+                    provider_type="llm_wiki_django",
+                    base_url="http://127.0.0.1:8091",
+                    config_json=json.dumps(
+                        {"external_project_id": "proj-0", "external_project_name": "清算规则"}
+                    ),
+                    priority=10,
                     enabled=True,
                 ),
                 ProjectKnowledgeSource(
@@ -354,4 +383,12 @@ def test_project_out_counts_configured_knowledge_sources(tmp_app_data):
         session.commit()
 
     refreshed = client.get(f"/api/projects/{project['id']}").json()
-    assert refreshed["knowledge_source_count"] == 1
+    assert refreshed["knowledge_source_count"] == 2
+    assert [item["name"] for item in refreshed["knowledge_sources"]] == [
+        "更高优先级知识库",
+        "已启用且配置Scope",
+    ]
+    assert [item["external_project_name"] for item in refreshed["knowledge_sources"]] == [
+        "清算规则",
+        "交易规则",
+    ]

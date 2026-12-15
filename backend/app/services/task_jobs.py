@@ -34,8 +34,11 @@ from app.services.task_pipeline import (
     run_optimize_prompt,
     run_regenerate,
     run_review,
+    run_revise_from_review,
 )
 from app.services.task_state import transition
+from app.services.retrieval_agent import cancel_retrieval_sessions, interrupt_pending_retrieval
+from app.services.review_agent import interrupt_pending_review, cancel_review_sessions
 from app.services.task_stream import task_stream
 
 logger = logging.getLogger(__name__)
@@ -248,6 +251,7 @@ def _fail_if_stuck(session: Session, task_id: int, message: str) -> bool:
         "generating",
         "reviewing",
         "optimizing",
+        "revising",
         "regenerating",
     ):
         task.status = "failed"
@@ -410,6 +414,8 @@ def recover_generation_jobs() -> list[int]:
     - ``reviewing``: reschedule ``job_review`` if a draft exists, otherwise fail safely
     - ``optimizing``: reschedule ``job_optimize_prompt`` if a review exists, otherwise revert to ``reviewed``
     """
+    review_cancel_ids: list[str] = []
+    retrieval_cancel_ids: list[str] = []
     with Session(get_engine()) as session:
         checkpoint_tasks = session.exec(
             select(GenerationTask)
@@ -492,7 +498,7 @@ def recover_generation_jobs() -> list[int]:
 
         other_tasks = session.exec(
             select(GenerationTask)
-            .where(GenerationTask.status.in_({"retrieving", "regenerating", "reviewing", "optimizing"}))
+            .where(GenerationTask.status.in_({"retrieving", "regenerating", "reviewing", "optimizing", "revising"}))
             .order_by(GenerationTask.id.asc())
         ).all()
         retrieving_ids: list[int] = []
@@ -508,6 +514,10 @@ def recover_generation_jobs() -> list[int]:
             if live_snap is not None and live_snap.get("terminal") is None:
                 continue
             if task.status == "retrieving":
+                handled, session_ids = interrupt_pending_retrieval(session, task)
+                retrieval_cancel_ids.extend(session_ids)
+                if handled:
+                    continue
                 append_event(
                     session,
                     task_id,
@@ -524,6 +534,10 @@ def recover_generation_jobs() -> list[int]:
                 )
                 regenerating_ids.append(task_id)
             elif task.status == "reviewing":
+                handled, session_ids = interrupt_pending_review(session, task)
+                review_cancel_ids.extend(session_ids)
+                if handled:
+                    continue
                 has_draft = (
                     session.exec(
                         select(CaseDraft.id).where(CaseDraft.task_id == task_id)
@@ -549,6 +563,12 @@ def recover_generation_jobs() -> list[int]:
                         "recovery",
                         "进程重启导致评审中断且缺少草稿，已标记失败",
                     )
+            elif task.status == "revising":
+                task.status = transition(task.status, "failed")
+                task.error_message = "服务重启导致定向修订中断，请重新发起修订"
+                task.updated_at = now
+                session.add(task)
+                append_event(session, task_id, "revise", task.error_message)
             elif task.status == "optimizing":
                 has_review = (
                     session.exec(
@@ -579,6 +599,13 @@ def recover_generation_jobs() -> list[int]:
         session.commit()
 
     ids: list[int] = []
+    if review_cancel_ids:
+        threading.Thread(target=cancel_review_sessions, args=(review_cancel_ids,),
+                         name="review-recovery-cancel", daemon=True).start()
+    if retrieval_cancel_ids:
+        threading.Thread(target=cancel_retrieval_sessions, args=(retrieval_cancel_ids,),
+                         name="retrieval-recovery-cancel", daemon=True).start()
+
     for task_id, checkpoint_id, auto_review, token, kind in claimed_rows:
         status = "generating_test_points" if kind == "retrieval" else "generating"
         task_stream.start(task_id, status=status, message="恢复中断的生成任务")
@@ -724,6 +751,49 @@ def job_optimize_prompt(task_id: int) -> None:
             )
         except Exception:
             logger.exception("failed to mark task failed task_id=%s", task_id)
+
+
+def job_revise_from_review(
+    task_id: int,
+    *,
+    review_id: int | None = None,
+    selected_issue_indices: list[int] | None = None,
+    selected_missing_indices: list[int] | None = None,
+    extra_instruction: str = "",
+    expected_updated_at: datetime | None = None,
+) -> None:
+    expected_statuses = frozenset({"revising"})
+    claim = _claim_job(task_id, expected_statuses=expected_statuses, require_stream=False)
+    if not claim.claimed:
+        return
+    try:
+        with _acquire_task_slot(task_id):
+            if not _verify_claim_after_slot(
+                task_id, claim, expected_statuses=expected_statuses, require_stream=False,
+            ):
+                return
+            with Session(get_engine()) as session:
+                task = session.get(GenerationTask, task_id)
+                if (
+                    task is None or task.status != "revising" or task.created_at != claim.launch_created_at
+                    or (expected_updated_at is not None and task.updated_at != expected_updated_at)
+                ):
+                    return
+                run_revise_from_review(
+                    session, task_id, review_id=review_id, selected_issue_indices=selected_issue_indices,
+                    selected_missing_indices=selected_missing_indices, extra_instruction=extra_instruction,
+                )
+    except Exception as exc:
+        logger.exception("background revision failed task_id=%s", task_id)
+        with task_locks.hold(task_id), Session(get_engine()) as session:
+            task = session.get(GenerationTask, task_id)
+            if (
+                task is not None and task.status == "revising" and task.created_at == claim.launch_created_at
+                and (expected_updated_at is None or task.updated_at == expected_updated_at)
+            ):
+                message = f"后台定向修订失败: {exc}"
+                append_event(session, task_id, "revise", message[:500])
+                _fail_if_stuck(session, task_id, message)
 
 
 def mark_task_status(

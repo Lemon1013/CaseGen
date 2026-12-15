@@ -15,8 +15,9 @@ ALLOWED = {
     "generating": {"generating_test_points", "retrieving", "generated", "failed"},
     "generated": {"reviewing", "regenerating", "finalized", "failed"},
     "reviewing": {"reviewed", "failed"},
-    "reviewed": {"reviewing", "optimizing", "regenerating", "finalized", "failed"},
+    "reviewed": {"reviewing", "optimizing", "revising", "regenerating", "finalized", "failed"},
     "optimizing": {"reviewed", "failed"},
+    "revising": {"generated", "failed"},
     "regenerating": {"retrieving", "failed"},
     "finalized": set(),
     "failed": {
@@ -24,6 +25,7 @@ ALLOWED = {
         "generating_test_points",
         "reviewing",
         "optimizing",
+        "revising",
         "regenerating",
     },
 }

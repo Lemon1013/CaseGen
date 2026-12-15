@@ -866,4 +866,3 @@ def test_agent_save_cases_blocks_archived_requirement_and_long_title_alignment(t
         },
     )
     assert http_resp.status_code == 409, http_resp.text
-

@@ -311,6 +311,10 @@ def test_service_token_auth_project_isolation_and_revoke(tmp_app_data, monkeypat
     admin_denied = bot.get("/api/users", headers=bot_headers)
     assert admin_denied.status_code == 403
 
+    # A monitor token is not a user session, even inside its own project.
+    for path in ("/api/tasks", "/api/agent/conversations", "/api/agent-configs"):
+        assert bot.get(f"{path}?project_id={p2_id}", headers=bot_headers).status_code == 403
+
     # Revoke token -> immediate 401.
     revoked = admin_client.post(
         f"/api/projects/{p2_id}/service-tokens/{token_data['id']}/revoke?project_id={p2_id}",

@@ -180,6 +180,113 @@ def test_assemble_task_context_with_external_hits_full_budget():
     assert label_map.get("[e1]") == 30
 
 
+def test_assemble_task_context_preserves_multiple_sections_from_same_external_doc():
+    """Multi-section hits from one large external document must not be capped at 2200 chars."""
+    external_hits = [
+        {
+            "id": 100 + i,
+            "chunk_id": 100 + i,
+            "knowledge_source_id": 3,
+            "source_name": "规则库",
+            "provider_type": "llm_wiki_django",
+            "title": "上交所交易规则",
+            "path": "raw/sources/rules.docx",
+            "file_path": "raw/sources/rules.docx",
+            "document_path": "raw/sources/rules.docx",
+            "heading_path": f"第四章 > 第{i}节",
+            "score": 10.0 - i,
+            "snippet": f"摘要{i}",
+            "evidence_snippet": f"条款MARKER_{i}_START " + ("正文内容" * 260) + f" CLAUSE_END_{i}",
+            "task_citation_id": 100 + i,
+        }
+        for i in range(1, 8)
+    ] + [
+        {
+            "id": 201,
+            "chunk_id": 201,
+            "knowledge_source_id": 3,
+            "source_name": "规则库",
+            "provider_type": "llm_wiki_django",
+            "title": "补充说明",
+            "path": "raw/sources/supplement.md",
+            "file_path": "raw/sources/supplement.md",
+            "document_path": "raw/sources/supplement.md",
+            "heading_path": "2.4 舍入边界",
+            "score": 8.0,
+            "snippet": "舍入摘要",
+            "evidence_snippet": "SUPPLEMENT_MARKER 舍入规则完整正文。",
+            "task_citation_id": 201,
+        }
+    ]
+
+    context = assemble_task_context(
+        [],
+        [],
+        external_hits=external_hits,
+        query="收盘价 停牌 14:57 复牌",
+        max_chars=18000,
+        include_explain=True,
+    )
+
+    ext_text = context["external_context"]
+    # All 7 sections (~7,500 chars total) from rules.docx and the supplement must be preserved intact.
+    for i in range(1, 8):
+        assert f"MARKER_{i}_START" in ext_text
+        assert f"CLAUSE_END_{i}" in ext_text
+    assert "SUPPLEMENT_MARKER" in ext_text
+    assert len(ext_text) > 7000
+    assert context["explain"]["item_caps"]["external_document"] > 2200
+
+
+def test_assemble_task_context_external_max_min_fairness_under_budget_pressure():
+    """Under tight budget, a small document stays intact while the large doc absorbs surplus."""
+    large_hits = [
+        {
+            "id": i,
+            "chunk_id": i,
+            "title": "大文档",
+            "path": "raw/sources/large.docx",
+            "document_path": "raw/sources/large.docx",
+            "evidence_snippet": f"LARGE_{i} " + ("甲" * 2000),
+            "task_citation_id": i,
+        }
+        for i in range(1, 7)
+    ]
+    small_hit = {
+        "id": 99,
+        "chunk_id": 99,
+        "title": "小文档",
+        "path": "raw/sources/small.md",
+        "document_path": "raw/sources/small.md",
+        "evidence_snippet": "SMALL_DOC_FULL_CONTENT_SHOULD_SURVIVE",
+        "task_citation_id": 99,
+    }
+    context = assemble_task_context(
+        [],
+        [],
+        external_hits=[*large_hits, small_hit],
+        query="测试",
+        max_chars=6000,
+        include_explain=True,
+    )
+    assert "SMALL_DOC_FULL_CONTENT_SHOULD_SURVIVE" in context["external_context"]
+    # Large document receives the remaining budget well beyond the old 2200 cap.
+    assert len(context["external_context"]) > 4500
+
+    # Explicit max_external_document_chars still enforces a hard cap when requested.
+    capped = assemble_task_context(
+        [],
+        [],
+        external_hits=[*large_hits, small_hit],
+        query="测试",
+        max_chars=6000,
+        max_external_document_chars=1200,
+        include_explain=True,
+    )
+    assert capped["explain"]["item_caps"]["external_document"] == 1200
+    assert len(capped["external_context"]) < 2600
+
+
 def test_project_knowledge_search_with_legacy_source_migration(tmp_app_data):
     client = TestClient(create_app())
     proj_resp = client.post("/api/projects", json={"name": "外部知识集成项目", "slug": "ext-test"}).json()

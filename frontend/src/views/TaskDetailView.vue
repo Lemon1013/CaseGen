@@ -49,6 +49,7 @@ const livePreviewText = ref('')
 const liveStageMessage = ref('')
 const liveStageStatus = ref('')
 const liveStreamError = ref('')
+const dismissedErrorKey = ref('')
 
 let pollTimer: number | null = null
 let liveStreamTaskId: number | null = null
@@ -86,10 +87,16 @@ const showEmptyCitationBanner = computed(() =>
 )
 const pendingRevisions = computed(() => revisions.value.filter((r) => r.status === 'pending'))
 const latestReview = computed(() => task.value?.latest_review || reviews.value[0] || null)
+const canRevise = computed(() =>
+  task.value?.status === 'reviewed'
+  && !task.value.finalized_draft_id
+  && Boolean(latestReview.value?.payload?.issues?.length || latestReview.value?.payload?.missing_scenarios?.length),
+)
 const highlightFinal = computed(() => {
   if (!task.value || task.value.status === 'finalized') return false
   const review = latestReview.value
-  return Boolean(review && (review.payload?.ready_for_final || review.score >= 80))
+  return Boolean(review && String(review.draft_id) === activeDraftTab.value
+    && (review.payload?.ready_for_final || review.score >= 80))
 })
 
 const { draftScrollStyle, scheduleSyncDraftDepth } = useDraftDepthSync([
@@ -146,10 +153,16 @@ async function fetchTaskBundle(id: number) {
     ? await getTestPointCheckpoint(id, projectId.value).catch(() => null)
     : null
   const coverageFresh = await getTaskCoverage(id, projectId.value).catch(() => null)
-  return { t, d, e, rev, revs, c, retrievalFresh, testPointFresh, coverageFresh }
+  const freshDrafts = t.status === 'generated' && (t.latest_draft_version ?? 0) > (d[0]?.version ?? 0)
+    ? await listDrafts(id, projectId.value)
+    : d
+  return { t, d: freshDrafts, e, rev, revs, c, retrievalFresh, testPointFresh, coverageFresh }
 }
 
 function applyBundle(bundle: Awaited<ReturnType<typeof fetchTaskBundle>>, keepActiveIfPresent: boolean) {
+  const latestDraft = bundle.d[0]
+  const newRevision = latestDraft?.prompt_version_ref?.startsWith('revise:')
+    && latestDraft.id !== drafts.value[0]?.id
   task.value = bundle.t
   drafts.value = bundle.d
   events.value = bundle.e
@@ -160,7 +173,9 @@ function applyBundle(bundle: Awaited<ReturnType<typeof fetchTaskBundle>>, keepAc
   testPointCheckpoint.value = bundle.t.status === 'awaiting_test_point_confirmation' ? bundle.testPointFresh : null
   coverage.value = bundle.coverageFresh
   if (!bundle.d.length) return
-  if (!keepActiveIfPresent) {
+  if (newRevision) {
+    activeDraftTab.value = String(latestDraft.id)
+  } else if (!keepActiveIfPresent) {
     if (!activeDraftTab.value) activeDraftTab.value = String(bundle.d[0].id)
   } else if (!bundle.d.some((x) => String(x.id) === activeDraftTab.value)) {
     activeDraftTab.value = String(bundle.d[0].id)
@@ -219,9 +234,14 @@ const {
   confirmingTestPoints,
   applyDialogVisible,
   selectedRevision,
+  reviseDialogVisible,
+  selectedReview,
+  openReviseDialog,
+  confirmRevise,
   retryModelDialogVisible,
   finalizeConflictDialogVisible,
   finalizeConflicts,
+  pendingFinalizePendingCount,
   resetDialogState,
   confirmCheckpoint,
   saveTestPoints,
@@ -241,9 +261,11 @@ const {
   taskId,
   projectId,
   task,
+  drafts,
   events,
   revisions,
   pendingRevisions,
+  latestReview,
   checkpoint,
   testPointCheckpoint,
   activeDraftTab,
@@ -286,6 +308,7 @@ function shouldStopPostGen(status?: string) {
   return [
     'reviewing',
     'optimizing',
+    'revising',
     'reviewed',
     'failed',
     'finalized',
@@ -307,7 +330,7 @@ function startPostGenerationConfirmation(id: number) {
     await refreshLight()
     if (isStale()) return
     const status = task.value!.status
-    if (status === 'reviewing' || status === 'optimizing') {
+    if (status === 'reviewing' || status === 'optimizing' || status === 'revising') {
       startPolling()
       cancelPostGenerationConfirmation()
       return
@@ -433,17 +456,41 @@ const showLivePreview = computed(() =>
     || liveStream.reconnecting.value,
   ),
 )
+const activeErrorMessage = computed(() => task.value?.error_message || liveStreamError.value || '')
+const activeErrorKey = computed(() => {
+  if (!activeErrorMessage.value) return ''
+  return `${task.value?.id ?? taskId.value}|${task.value?.updated_at ?? ''}|${activeErrorMessage.value}`
+})
+const showErrorAlert = computed(() =>
+  Boolean(activeErrorMessage.value && activeErrorKey.value !== dismissedErrorKey.value),
+)
+
+function dismissErrorAlert() {
+  dismissedErrorKey.value = activeErrorKey.value
+  if (liveStreamError.value) {
+    liveStreamError.value = ''
+  }
+}
+
+watch(activeErrorMessage, (value) => {
+  if (!value) dismissedErrorKey.value = ''
+})
 
 function syncLiveStream() {
   if (isUnmounted) return
   if (!isLiveGeneration.value) {
     if (task.value?.status === 'failed') {
       livePreviewText.value = ''
-      liveStreamError.value = task.value?.error_message || liveStreamError.value
-    } else if (task.value && !shouldPollTaskStatus(task.value.status)) {
+      if (task.value.error_message) {
+        liveStreamError.value = ''
+      }
+    } else if (task.value) {
       livePreviewText.value = ''
       liveStageMessage.value = ''
       liveStageStatus.value = ''
+      if (!streamAuthFailed) {
+        liveStreamError.value = ''
+      }
     }
     liveStream.close('manual')
     liveStreamTaskId = null
@@ -490,6 +537,7 @@ watch(taskId, () => {
   liveStageMessage.value = ''
   liveStageStatus.value = ''
   liveStreamError.value = ''
+  dismissedErrorKey.value = ''
   resetDialogState()
   task.value = null
   drafts.value = []
@@ -518,7 +566,9 @@ onUnmounted(() => {
     <div class="page-header">
       <div>
         <div class="back">
-          <el-button link type="primary" @click="router.push('/tasks')">← 返回列表</el-button>
+          <el-button link type="primary" @click="router.push({ path: '/tasks', query: { ...route.query } })">
+            ← 返回场景生成
+          </el-button>
         </div>
         <h1 class="page-title">
           <span class="task-spec-id">TASK // #{{ task?.id ?? taskId }}</span>
@@ -545,7 +595,7 @@ onUnmounted(() => {
       show-icon
       :closable="false"
       title="未关联外部知识引用"
-      description="当前任务未命中外部知识库条目，用例基于需求描述与补充上下文生成。如需知识依据，可联系管理员配置外部知识库或补充需求背景后再重新生成。"
+      description="当前任务未命中外部知识库条目，测试场景基于需求描述与补充上下文生成。如需知识依据，可联系管理员配置外部知识库或补充需求背景后再重新生成。"
       style="margin-bottom: 16px"
     />
 
@@ -568,12 +618,13 @@ onUnmounted(() => {
     />
 
     <el-alert
-      v-if="task?.error_message || liveStreamError"
+      v-if="showErrorAlert"
       type="error"
       show-icon
-      :closable="false"
-      :title="task?.error_message || liveStreamError"
+      closable
+      :title="activeErrorMessage"
       style="margin-bottom: 16px"
+      @close="dismissErrorAlert"
     />
 
     <div class="actions action-bar" v-if="task">
@@ -581,10 +632,11 @@ onUnmounted(() => {
         <el-button type="primary" :loading="acting" @click="onGenerate">生成</el-button>
       </template>
       <template v-else-if="task.status === 'generated'">
-        <el-button type="primary" :loading="acting" @click="onReview">评审</el-button>
+        <el-button type="primary" :loading="acting" @click="onReview">Agent 评审</el-button>
         <el-button :loading="acting" @click="onFinalize">终版</el-button>
       </template>
       <template v-else-if="task.status === 'reviewed'">
+        <el-button v-if="canRevise" type="primary" :loading="acting" @click="openReviseDialog">按评审修订</el-button>
         <el-button type="primary" :loading="acting" @click="onOptimize">优化 Prompt</el-button>
         <el-button :loading="acting" @click="onRegenerate">再生成</el-button>
         <el-button type="success" :loading="acting" @click="onFinalize">终版</el-button>
@@ -603,8 +655,8 @@ onUnmounted(() => {
         </el-tag>
       </template>
 
-      <el-button v-if="pendingRevisions.length" type="warning" :loading="acting" @click="openApplyDialog()">
-        查看并应用 Prompt（{{ pendingRevisions.length }}）
+      <el-button v-if="pendingRevisions.length && task.status !== 'revising'" type="warning" :loading="acting" @click="openApplyDialog()">
+        查看新版 Prompt（{{ pendingRevisions.length }}）
       </el-button>
     </div>
 
@@ -650,9 +702,11 @@ onUnmounted(() => {
                   size="small"
                   @click="router.push({ path: '/cases', query: { ...route.query, requirement_id: String(task.requirement_id) } })"
                 >
-                  查看入库用例 →
+                  查看入库场景 →
                 </el-button>
-                <span class="meta">更新于 {{ formatTime(task?.updated_at || '') }}</span>
+                <span class="meta">
+                  提交用户：{{ task?.created_by_display_name || task?.created_by_username || '-' }} · 更新于 {{ formatTime(task?.updated_at || '') }}
+                </span>
               </div>
             </div>
           </template>
@@ -681,11 +735,14 @@ onUnmounted(() => {
           :events="events"
           :coverage="coverage"
           :citations="citations"
-          :citation-count="citations.length || task?.citation_count || 0"
+          :citation-count="citations.length"
           :project-id="task?.project_id ?? projectId"
           :latest-review="latestReview"
           :revisions="revisions"
-          :can-apply-revision="task?.status !== 'finalized'"
+          :can-apply-revision="task?.status !== 'finalized' && task?.status !== 'revising'"
+          :can-revise="canRevise"
+          :acting="acting"
+          @revise="openReviseDialog"
           @apply-revision="openApplyDialog"
         />
       </el-col>
@@ -694,12 +751,16 @@ onUnmounted(() => {
     <TaskActionDialogs
       v-model:apply-visible="applyDialogVisible"
       :selected-revision="selectedRevision"
+      v-model:revise-visible="reviseDialogVisible"
+      :selected-review="selectedReview"
+      @confirm-revise="confirmRevise"
       v-model:retry-model-visible="retryModelDialogVisible"
       :models="models"
       :default-model-id="task?.model_id ?? null"
       :task-error-message="task?.error_message"
       v-model:finalize-conflict-visible="finalizeConflictDialogVisible"
       :finalize-conflicts="finalizeConflicts"
+      :pending-items-case-count="pendingFinalizePendingCount"
       :acting="acting"
       @confirm-apply="confirmApply"
       @confirm-retry-model="onSwitchModelAndRetry"

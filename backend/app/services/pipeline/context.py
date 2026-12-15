@@ -18,7 +18,8 @@ from app.models.entities import (
     TaskCitation,
     TestPoint,
 )
-from app.services.case_management import CASE_HEADING_RE, split_case_draft
+from app.services.case_management import CASE_HEADING_RE, parse_case_detail, split_case_draft
+from app.services.task_citations import effective_task_citations, task_citation_label_map
 from app.services.pipeline.common import _focus_tags, _reference_cases_for_task
 from app.services.test_points import (
     point_citation_ids,
@@ -291,6 +292,54 @@ def _context_header(citation: Mapping[str, Any]) -> str:
     return " ".join(parts) + "\n"
 
 
+def _max_min_group_caps(
+    citations: list[dict[str, Any]],
+    hits: list[dict[str, Any]],
+    *,
+    budget: int,
+    item_cap: int,
+) -> dict[str, int]:
+    """Compute per-document caps with max-min fairness so no surplus is stranded.
+
+    Small documents keep their full needed characters while any unused share
+    flows to multi-section documents instead of being truncated at a fixed
+    single-item limit.
+    """
+    if budget <= 0 or not citations:
+        return {}
+    demands: dict[str, int] = {}
+    for citation, hit in zip(citations, hits):
+        group = str(citation.get("_context_group") or "")
+        need = min(max(0, item_cap), len(hit.get("_context_content") or ""))
+        demands[group] = demands.get(group, 0) + need
+    if not demands:
+        return {}
+
+    allocations = {group: 0 for group in demands}
+    remaining = max(0, int(budget))
+    unfinished = [group for group, need in demands.items() if need > 0]
+    while remaining > 0 and unfinished:
+        share = remaining // len(unfinished)
+        if share == 0:
+            for group in unfinished:
+                if remaining <= 0:
+                    break
+                if allocations[group] < demands[group]:
+                    allocations[group] += 1
+                    remaining -= 1
+            break
+        next_unfinished: list[str] = []
+        for group in unfinished:
+            room = demands[group] - allocations[group]
+            grant = min(room, share)
+            allocations[group] += grant
+            remaining -= grant
+            if allocations[group] < demands[group]:
+                next_unfinished.append(group)
+        unfinished = next_unfinished
+    return allocations
+
+
 def _fair_render_context_group(
     citations: list[dict[str, Any]],
     hits: list[dict[str, Any]],
@@ -298,6 +347,7 @@ def _fair_render_context_group(
     budget: int,
     item_cap: int,
     group_cap: int | None,
+    group_caps: Mapping[str, int] | None = None,
     query: str,
 ) -> str:
     """Render a group with equal initial shares and bounded redistribution."""
@@ -325,12 +375,19 @@ def _fair_render_context_group(
     limits = [min(max(0, item_cap), len(contents[i])) for i in selected]
     allocations = [0 for _ in selected]
     group_used: dict[str, int] = {}
+
+    def _cap_for_group(group: str) -> int | None:
+        if group_caps is not None:
+            return group_caps.get(group, 0)
+        return group_cap
+
     share = body_budget // len(selected) if selected else 0
     for offset, index in enumerate(selected):
         group = str(citations[index].get("_context_group") or "")
         allowed = limits[offset]
-        if group_cap is not None:
-            allowed = min(allowed, max(0, group_cap - group_used.get(group, 0)))
+        effective_cap = _cap_for_group(group)
+        if effective_cap is not None:
+            allowed = min(allowed, max(0, effective_cap - group_used.get(group, 0)))
         allocations[offset] = min(allowed, share)
         group_used[group] = group_used.get(group, 0) + allocations[offset]
 
@@ -340,8 +397,9 @@ def _fair_render_context_group(
         for offset, index in enumerate(selected):
             group = str(citations[index].get("_context_group") or "")
             allowed = limits[offset] - allocations[offset]
-            if group_cap is not None:
-                allowed = min(allowed, max(0, group_cap - group_used.get(group, 0)))
+            effective_cap = _cap_for_group(group)
+            if effective_cap is not None:
+                allowed = min(allowed, max(0, effective_cap - group_used.get(group, 0)))
             if allowed <= 0:
                 continue
             step = min(allowed, remaining)
@@ -412,6 +470,7 @@ def assemble_task_context(
     max_source_item_chars: int = _DEFAULT_SOURCE_ITEM_CHARS,
     max_external_item_chars: int = _DEFAULT_SOURCE_ITEM_CHARS,
     max_source_document_chars: int | None = None,
+    max_external_document_chars: int | None = None,
     include_explain: bool = False,
 ) -> dict[str, Any]:
     """Assemble fair Wiki/source/external context plus traceable citations."""
@@ -620,13 +679,36 @@ def assemble_task_context(
         group_cap=source_group_cap,
         query=query,
     )
+    external_item_cap = max(0, int(max_external_item_chars))
+    if max_external_document_chars is not None:
+        external_group_cap: int | None = max(0, int(max_external_document_chars))
+        external_group_caps: dict[str, int] | None = None
+        explained_external_doc_cap = int(external_group_cap)
+    elif has_external:
+        ext_headers = [_context_header(citation) for citation in external_citations]
+        ext_header_cost = sum(len(h) for h in ext_headers) + 2 * max(0, len(ext_headers) - 1)
+        ext_body_budget = max(0, external_budget - min(external_budget, ext_header_cost))
+        external_group_caps = _max_min_group_caps(
+            external_citations,
+            external,
+            budget=ext_body_budget,
+            item_cap=external_item_cap,
+        )
+        external_group_cap = None
+        explained_external_doc_cap = max(external_group_caps.values(), default=0)
+    else:
+        external_group_cap = 0
+        external_group_caps = None
+        explained_external_doc_cap = 0
+
     external_context = (
         _fair_render_context_group(
             external_citations,
             external,
             budget=external_budget,
-            item_cap=max(0, int(max_external_item_chars)),
-            group_cap=max(0, int(max_external_item_chars)),
+            item_cap=external_item_cap,
+            group_cap=external_group_cap,
+            group_caps=external_group_caps,
             query=query,
         )
         if has_external
@@ -701,6 +783,7 @@ def assemble_task_context(
                 "source": int(max_source_item_chars),
                 "external": int(max_external_item_chars),
                 "source_document": int(source_group_cap),
+                "external_document": int(explained_external_doc_cap),
             },
         }
     return result
@@ -750,6 +833,16 @@ def _append_supplemental_context(messages: list[dict[str, str]], supplemental_te
         )
 
 
+def _task_citation_label_map(session: Session, task_id: int) -> dict[int, str]:
+    """Build task-wide citation labels matching review.py ordering (TaskCitation.id ASC)."""
+    all_rows = session.exec(
+        select(TaskCitation)
+        .where(TaskCitation.task_id == task_id)
+        .order_by(col(TaskCitation.id).asc())
+    ).all()
+    return task_citation_label_map(all_rows)
+
+
 def _citations_for_point(
     session: Session,
     task_id: int,
@@ -758,7 +851,7 @@ def _citations_for_point(
     fallback_citation_ids: Iterable[int] | None = None,
     max_chars: int | None = None,
 ) -> str:
-    """Collect evidence text bound to a test point, with optional confirmed-citation fallback."""
+    """Collect evidence text bound to a test point using task-global citation labels."""
     c_ids: list[int] = []
     if point.id is not None:
         c_ids = point_citation_ids(session, int(point.id))
@@ -766,29 +859,30 @@ def _citations_for_point(
         c_ids = list(dict.fromkeys(int(cid) for cid in fallback_citation_ids))
     if not c_ids:
         return ""
-    rows = session.exec(
-        select(TaskCitation)
-        .where(TaskCitation.task_id == task_id)
-        .where(TaskCitation.id.in_(c_ids))
-        .order_by(col(TaskCitation.id).asc())
-    ).all()
+    label_map = _task_citation_label_map(session, task_id)
+    rows = [row for row in effective_task_citations(session, task_id) if row.id in c_ids]
     if not rows:
         return ""
+    return _render_task_citations(rows, label_map, max_chars)
+
+
+def _render_task_citations(
+    rows: list[TaskCitation], label_map: dict[int, str], max_chars: int | None
+) -> str:
     parts: list[str] = []
-    external_index = 0
     per_item_limit: int | None = None
     if max_chars is not None and max_chars > 0:
         per_item_limit = max(120, max_chars // len(rows))
     used = 0
     for r in rows:
         title = r.title or "引用"
-        if r.citation_type == "external":
-            external_index += 1
-            label = f"[E{external_index}]"
+        label = label_map.get(int(r.id)) if r.id is not None else None
+        if r.citation_type in ("external", "source"):
             body = (r.content_excerpt or r.snippet or "").strip()
         else:
-            label = f"[{r.citation_type}]"
             body = (r.snippet or r.content_excerpt or "").strip()
+        if not label:
+            label = f"[{r.citation_type}]"
         header = f"{label} {title} ({r.path})\n"
         if max_chars is not None:
             remaining = max_chars - used - len(header) - (2 if parts else 0)
@@ -801,6 +895,153 @@ def _citations_for_point(
         parts.append(block)
         used += len(block) + (2 if len(parts) > 1 else 0)
     return "\n\n".join(parts)
+
+
+def _all_task_citations_text(
+    session: Session, task_id: int, max_chars: int | None = None
+) -> tuple[str, set[str]]:
+    rows = effective_task_citations(session, task_id)
+    labels = _task_citation_label_map(session, task_id) if rows else {}
+    budget = config.MAX_CONTEXT_CHARS if max_chars is None else max_chars
+    evidence = _render_task_citations(rows, labels, budget)
+    return evidence, {labels[int(row.id)].strip("[]") for row in rows}
+
+
+def _revision_context(
+    requirement: Requirement, granularity: str, points: list[TestPoint], evidence: str
+) -> str:
+    directory = "\n".join(
+        f"{point.stable_key} | {point.title} | {point.verification_goal} | "
+        f"{point.dimension} | {point.priority}"
+        for point in points
+    )
+    return (
+        f"# 需求背景 [REQ]\n标题：{requirement.title}\n描述：{requirement.description}\n"
+        f"生成粒度：{granularity}\n关注标签：{'、'.join(_focus_tags(requirement))}\n\n"
+        "# 已确认测试点清单（选择最贴近的测试点）\n"
+        f"{directory or '（无）'}\n\n# 全量已确认业务规则与引用证据\n{evidence or '（无）'}"
+    )
+
+
+def _build_gap_fill_messages(
+    system_prompt: str,
+    requirement: Requirement,
+    granularity: str,
+    points: list[TestPoint],
+    evidence: str,
+    summaries: list[str],
+    supplemental_text: str,
+    *,
+    max_cases: int,
+    revision_notes: str = "",
+) -> list[dict[str, str]]:
+    prefix = "TC-REV" if revision_notes else "TC-GAP"
+    scope = (
+        "仅针对下列评审意见与补充说明新增缺失场景。"
+        if revision_notes else
+        "执行全局覆盖审计与精准补漏。只补全量已确认证据有明文支撑的高价值遗漏。"
+    )
+    link = (
+        "关联测试点必须取自已确认清单，严禁编造 TP 编号。"
+        if points else "历史草稿没有测试点清单时可省略关联测试点。"
+    )
+    system = (
+        f"{system_prompt.rstrip()}\n\n# 缺口补全\n{scope}"
+        "【严格范围守卫】：所有补漏场景必须直接服务于 [REQ] 明确要求的核心对象与主规则，"
+        "严禁补充外部证据中顺带出现的相邻模块、其他交易方式（如竞价需求中的盘后固定价格交易/大宗交易）"
+        "或纯外围前置校验（如纯除权息参考价计算、无涨跌幅限制有效申报价格范围等）。"
+        "只补摘要完全未覆盖的核心规则分支或遗漏的关键具名对象、类型、精度、回退路径。"
+        f"宁缺毋滥：若无确属 [REQ] 核心范围的明显漏项，直接只输出 NO_GAP，绝不凑满上限。"
+        f"最多输出 {max_cases} 条精炼完整的场景，使用 ## {prefix}-01 等编号，优先级限 P0/P1/P2。{link}"
+        "规则引用只允许 [REQ] 及全量已确认证据中的任务级编号。"
+    )
+    summary = "\n".join(_format_prior_scenario_summaries(summaries, max_chars=4000))
+    user = (
+        f"{_revision_context(requirement, granularity, points, evidence)}\n\n"
+        f"# 已生成全部场景摘要（仅补遗漏）\n{summary}"
+    )
+    if revision_notes:
+        user += f"\n\n# 选中的修订意见\n{revision_notes}"
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    _append_supplemental_context(messages, supplemental_text)
+    return messages
+
+
+def _strip_case_output(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2][:-3].strip()
+    return text
+
+
+def _case_output_sections(text: str) -> list[dict[str, Any]]:
+    heading = CASE_HEADING_RE.search(text)
+    return split_case_draft(text[heading.start():]) if heading else []
+
+
+def _case_rejection_reason(
+    section: dict[str, Any], point_keys: set[str] | None, citation_labels: set[str]
+) -> str | None:
+    if not section["priority_present"]:
+        return "invalid_priority"
+    keys = set(section["test_point_keys"])
+    if point_keys is not None and (not keys or not keys <= point_keys):
+        return "invalid_test_points"
+    citations = set(parse_case_detail(section)["citation_ids"])
+    if not citations <= citation_labels | {"REQ"}:
+        return "invalid_citations"
+    return None
+
+
+def _filter_and_normalize_gap_fill_chunk(
+    raw_text: str,
+    *,
+    point_keys: set[str] | None,
+    citation_labels: set[str],
+    seen_case_keys: set[str],
+    max_cases: int,
+    prefix: str = "TC-GAP",
+) -> tuple[str, dict[str, Any]]:
+    text = _strip_case_output(raw_text)
+    detail: dict[str, Any] = {
+        "gap_fill_enabled": True,
+        "gap_fill_status": "no_gap",
+        "gap_fill_added": 0,
+        "gap_fill_case_keys": [],
+        "gap_fill_dropped": {},
+    }
+    if not text or (text.splitlines()[0].strip() == "NO_GAP" and not CASE_HEADING_RE.search(text)):
+        return "", detail
+    sections = _case_output_sections(text)
+    kept: list[str] = []
+    keys: list[str] = []
+    dropped: dict[str, int] = {} if sections else {"missing_heading": 1}
+    used = {key.casefold() for key in seen_case_keys}
+    number = 1
+    for section in sections:
+        reason = _case_rejection_reason(section, point_keys, citation_labels)
+        if reason is None and len(kept) >= max_cases:
+            reason = "limit"
+        if reason:
+            dropped[reason] = dropped.get(reason, 0) + 1
+            continue
+        while f"{prefix}-{number:02d}".casefold() in used:
+            number += 1
+        key = f"{prefix}-{number:02d}"
+        markdown = section["content_md"]
+        heading = CASE_HEADING_RE.match(markdown)
+        start, end = heading.span(1)
+        kept.append(markdown[:start] + key + markdown[end:])
+        keys.append(key)
+        used.add(key.casefold())
+    seen_case_keys.update(keys)
+    detail.update(
+        gap_fill_status="added" if kept else "all_dropped",
+        gap_fill_added=len(kept),
+        gap_fill_case_keys=keys,
+        gap_fill_dropped=dropped,
+    )
+    return "\n\n".join(kept), detail
 
 
 def _test_points_text(session: Session, task_id: int) -> str:
@@ -869,6 +1110,66 @@ def _reference_cases_text(session: Session, task_id: int, *, max_chars: int = 30
     return encoded
 
 
+_PRIOR_SCENARIO_SUMMARY_MAX_CHARS = 1800
+_PRIOR_SCENARIO_GOAL_MAX_CHARS = 60
+_GOAL_LINE_RE = re.compile(r"^\s*[-*]\s*验证目标[：:]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _summarize_generated_chunk(
+    chunk_md: str, point: TestPoint | None = None, *, include_links: bool = False
+) -> list[str]:
+    """Extract compact one-line summaries from a generated test-point chunk."""
+    text = (chunk_md or "").strip()
+    if not text:
+        return []
+    summaries: list[str] = []
+    for item in split_case_draft(text):
+        case_key = str(item.get("case_key") or "").strip()
+        title = str(item.get("title") or "").strip()
+        content_md = str(item.get("content_md") or "")
+        if not case_key and not title:
+            continue
+        goal_match = _GOAL_LINE_RE.search(content_md)
+        goal = goal_match.group(1).strip() if goal_match else ""
+        if len(goal) > _PRIOR_SCENARIO_GOAL_MAX_CHARS:
+            goal = goal[: _PRIOR_SCENARIO_GOAL_MAX_CHARS - 1].rstrip() + "…"
+        label = f"{case_key} {title}".strip()
+        if include_links:
+            links = item["test_point_keys"] or ([point.stable_key] if point else [])
+            if links:
+                label = f"{case_key} [{', '.join(links)}] {title}"
+        if goal:
+            summaries.append(f"- {label}：{goal}")
+        else:
+            summaries.append(f"- {label}")
+    return summaries
+
+
+def _format_prior_scenario_summaries(
+    summaries: list[str] | None,
+    max_chars: int = _PRIOR_SCENARIO_SUMMARY_MAX_CHARS,
+) -> list[str]:
+    """Format accumulated prior scenario summaries within a strict character budget."""
+    if not summaries:
+        return []
+    kept: list[str] = []
+    total_chars = 0
+    for line in summaries:
+        cleaned = str(line or "").strip()
+        if not cleaned:
+            continue
+        added = len(cleaned) + (1 if kept else 0)
+        if kept and total_chars + added > max_chars:
+            kept.append("- …（更多前序场景已省略，仍须避免重复）")
+            break
+        if not kept and len(cleaned) > max_chars:
+            kept.append(cleaned[: max(1, max_chars - 1)].rstrip() + "…")
+            break
+        kept.append(cleaned)
+        total_chars += added
+    return kept
+
+
 def _build_point_generate_messages(
     system_prompt: str,
     requirement: Requirement,
@@ -878,6 +1179,8 @@ def _build_point_generate_messages(
     granularity: str = "standard",
     citations_text: str = "",
     reference_cases_text: str = "",
+    other_points: list[TestPoint] | None = None,
+    prior_scenario_summaries: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build focused prompt messages for a single test point in the point-by-point pipeline."""
     tags = _focus_tags(requirement)
@@ -897,47 +1200,66 @@ def _build_point_generate_messages(
     if tags:
         user_parts.append(f"关注标签：{', '.join(tags)}")
 
+    sibling_lines = [
+        f"- {p.title}"
+        for p in (other_points or [])
+        if getattr(p, "stable_key", None) != point.stable_key and str(getattr(p, "title", "") or "").strip()
+    ]
+    if sibling_lines:
+        user_parts.append("")
+        user_parts.append("# 本任务其他测试点（禁止越界重复覆盖）")
+        user_parts.extend(sibling_lines)
+
+    prior_lines = _format_prior_scenario_summaries(prior_scenario_summaries)
+    if prior_lines:
+        user_parts.append("")
+        user_parts.append("# 前序测试点已生成场景摘要（严禁重复，聚焦差异化分支）")
+        user_parts.extend(prior_lines)
+
     if citations_text.strip():
         user_parts.append("")
         user_parts.append("# 绑定的业务规则与引用证据")
         user_parts.append(citations_text.strip())
 
     granularity_rules = {
-        "compact": "生成粒度为【精简/compact】：本测试点仅需生成 1 条核心测试用例（聚焦核心主流程或最关键阻断）。",
-        "standard": "生成粒度为【标准/standard】：本测试点请生成 2~3 条测试用例（覆盖正向主流程、关键边界值或典型异常场景）。",
-        "detailed": "生成粒度为【详细/detailed】：本测试点请生成 3~5 条充分详尽的测试用例（全面覆盖正向路径、边界值、异常分支、逆向流程及状态冲突等）。",
+        "compact": "生成粒度为【精简/compact】：本测试点仅需生成 1 条核心测试场景（聚焦核心主流程或最关键阻断）。",
+        "standard": "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（若本测试点独立分支较多可适当放宽；不要为凑数重复生成同质微变体，也不要跨出本测试点范围或重复其他测试点）。",
+        "detailed": "生成粒度为【详细/detailed】：按本测试点实际独立规则分支生成 2~5 条测试场景（充分覆盖正向、边界、异常与状态冲突，但不越界重复其他测试点）。",
     }
     granularity_instruction = granularity_rules.get(
         granularity,
-        "生成粒度为【标准/standard】：本测试点请生成 2~3 条测试用例（覆盖正向主流程与关键异常场景）。",
+        "生成粒度为【标准/standard】：按本测试点实际独立规则分支按需产出测试场景，一般不超过 3 条（不要为凑数重复生成同质微变体，也不要跨出本测试点范围）。",
     )
 
     pt_num_part = re.sub(r"^TP-?", "", point.stable_key, flags=re.IGNORECASE) or f"{point_index:03d}"
     user_parts.append("")
     user_parts.append("# 硬性输出规范（必须严格遵守）")
     user_parts.append(
-        f"【用例数量规范】：{granularity_instruction}\n"
-        f"请仅针对上述测试点【{point.stable_key} · {point.title}】生成对应的测试用例 Markdown。\n"
-        f"【全局唯一编号要求】：为避免不同测试点之间产生重复编号冲突，本测试点下的用例必须统一采用 `## TC-{pt_num_part}-01`、`## TC-{pt_num_part}-02` ... 编号格式（如 `## TC-{pt_num_part}-01 用例标题`）。严禁所有测试点都从 TC-001 重新编号！\n"
-        "【证据引证红线】：严格只能引用本提示词上方【绑定的业务规则与引用证据】中明确列出的引文编号（如 `[S#]`、`[n]`、`[E#]`、`[REQ]`），严禁虚构任何不存在的编号（如 `[S30]` 等），正文中严禁保留未实例化的占位符 `[S#]`；引用法规细则时必须精准定位至最具体的最小执行条款（如第 8.7 款，严禁以第 8.1 款等章节总则替代）。\n"
-        "【断言客观性与严禁占位符】：测试步骤与预期必须给出可客观核验的系统状态（订单回报、撮合排队、行情字段等）。预期结果中【严禁输出任何 `<...>` 尖括号模板占位符】（如 `<恢复交易后的处理方式>` 等）；若证据未提供具体报文代码或状态枚举，请用确定性语言客观描述业务状态，并将未明确的字段统一沉淀到“### 待确认项”中。\n"
-        "【授权性规则分层设计】：若引用的规则包含“本所可以”、“有权采取”等授权性规则，必须按“监控识别预警 ➔ 待组织/人工处置指令 ➔ 接收正式决定 ➔ 系统网关执行”分步设计，不得断言为系统必然全自动执行。\n"
-        "【一例一目标】：单条用例只验证一个主要处置动作，避免把“取消交易”与“暂缓交收”用“或”合并验证。\n"
-        "每条用例必须严格包含以下元数据（顶格无额外缩进）：\n"
-        f"- 关联测试点：{point.stable_key}\n"
+        f"【场景数量规范】：{granularity_instruction}\n"
+        f"请仅针对上述测试点【{point.stable_key} · {point.title}】生成对应的测试场景 Markdown。\n"
+        "【职责边界与防重复】：若上方列出了“本任务其他测试点”或“前序测试点已生成场景摘要”，必须先核对已覆盖场景，严禁为了凑场景数量而重复前序相同的前置状态与预期断言，也不得越界覆盖其他测试点已承担的规则（如禁撤时段、未确认撤单、重复撤单等独立测试点）；若前序已覆盖基础主流程，本测试点应聚焦尚未覆盖的差异化分支、反向条件或临界边界。若本测试点本身属于待确认/规则缺口类问题，或证据仅写明“按交易所业务规则/产品配置执行”，仅生成 1 条聚焦规则缺口的场景，预期只描述已有事实并标明待规则/配置明确后确认，严禁推定默认生效/不生效或编造系统记录待确认日志。\n"
+        f"【全局唯一编号要求】：为避免不同测试点之间产生重复编号冲突，本测试点下的场景必须统一采用 `## TC-{pt_num_part}-01`、`## TC-{pt_num_part}-02` ... 编号格式（如 `## TC-{pt_num_part}-01 场景标题`）。严禁所有测试点都从 TC-001 重新编号！\n"
+        "【不涉及具体测试数据边界】：必须保留规则本身规定的时段（如 `9:15-9:25`）、阈值、比较符号（`>= / <`）和状态流转；严禁编造具体测试实例数据（账号、证券代码、具体申报价格/数量值、PBU 编号）或字段级/报文级断言；时段区间必须严格按证据排除禁撤阶段，触发与预期必须符合时间先后顺序。\n"
+        "【证据引证红线】：严格只能引用本提示词上方【绑定的业务规则与引用证据】中明确列出的任务级引文编号（如 `[E1]`、`[E2]`、`[REQ]`），优先填写外部知识编号 `[E#]`，严禁重新从 `[E1]` 编号或虚构任何不存在的编号，正文中严禁保留未实例化的占位符 `[E#]`；引用法规细则时必须精准定位至最具体的最小执行条款。\n"
+        "【预期业务结果可判定与严禁占位符】：预期业务结果必须给出可判定的业务变化（申报接收/拒绝/撤单结果、撮合进入时机、资金/持仓可用与冻结变化等），【严禁输出任何 `<...>` 尖括号模板占位符】；若证据存在冲突或规则缺口，请统一沉淀到“### 待确认项”中。\n"
+        "【授权性规则分层设计】：若引用的规则包含“本所可以”、“有权采取”等授权性规则，必须按“监控识别预警 ➔ 待组织/人工处置指令 ➔ 接收正式决定 ➔ 系统执行处置”分层设计，不得断言为系统必然全自动执行。\n"
+        "【一例一目标】：单条场景只验证一个核心规则或独立处置措施，避免把“取消交易”与“暂缓交收”用“或”合并验证。\n"
+        "每条场景必须严格包含以下元数据（顶格无额外缩进）：\n"
         f"- 优先级：{point.priority}\n"
         f"- 类型：{point.dimension}\n"
+        f"- 关联测试点：{point.stable_key}\n"
+        "- 规则引用：[E1], [E2]（优先填上方实际存在的外部知识编号；仅当规则源自需求本身时补充 [REQ]）\n"
         f"- 验证目标：{point.verification_goal}\n"
-        "用例主体必须包含规范的各小节：\n"
-        "### 前置条件\n"
-        "### 测试数据（若有）\n"
-        "### 测试步骤\n"
-        "1. 操作说明\n"
-        "   预期结果：断言说明（必须可客观核验，严禁输出 `<...>` 占位符）\n"
-        "2. ...\n"
+        "场景主体必须包含以下轻量核心小节（不要输出“测试数据”和“测试步骤”小节）：\n"
+        "### 前置状态\n"
+        "- 决定业务结果的业务状态、交易时段与边界条件\n"
+        "### 触发动作\n"
+        "- 用户或系统触发动作；先后顺序影响结果时按顺序保留必要时序\n"
+        "### 预期业务结果\n"
+        "- 可判定的业务变化，不写字段/报文级断言，严禁 `<...>` 占位符\n"
         "### 待确认项\n"
-        "- 影响执行但证据未明确的事项；没有写“无”\n\n"
-        "只能输出测试用例 Markdown，不得包含任何问候、开场白或解释文字。"
+        "- 选填：资料冲突或规则缺口时写；无则可省略或写“无”\n\n"
+        "只能输出测试场景 Markdown，不得包含任何问候、开场白或解释文字。"
     )
 
     messages = [
@@ -1024,7 +1346,7 @@ def _link_draft_to_test_points(
                 matched_point_ids.add(int(point_by_key[norm_k].id))
 
         if not matched_point_ids:
-            key_match = re.match(r"^TC-([A-Za-z0-9]+)-\d+$", case_key, re.IGNORECASE)
+            key_match = re.match(r"^(?:TC|TS)-([A-Za-z0-9]+)-\d+$", case_key, re.IGNORECASE)
             if key_match:
                 cand = f"TP-{key_match.group(1)}".upper()
                 if cand in point_by_key and point_by_key[cand].id is not None:
@@ -1051,4 +1373,4 @@ def _link_draft_to_test_points(
                         test_point_id=int(pt_id),
                     )
                 )
-    session.commit()
+    session.flush()

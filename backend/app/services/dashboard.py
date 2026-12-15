@@ -61,6 +61,7 @@ _TASK_GROUPS = (
             "generating",
             "reviewing",
             "optimizing",
+            "revising",
             "regenerating",
         ),
     ),

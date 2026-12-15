@@ -28,10 +28,12 @@ from app.api.agent_configs import router as agent_configs_router
 from app.api.dshhub import router as dshhub_router
 from app.api.users import router as users_router
 from app.api.dashboard import router as dashboard_router
+from app.api.dsh_settings import router as dsh_settings_router
 from app import config
 from app.config import ensure_data_dirs
 from app.db import get_engine, init_db
 from app.services.auth import get_user_for_token
+from app.services.dsh_settings import apply_dsh_settings
 from app.services.permissions import AuthIdentity, ROLE_USER, current_user, is_admin, snapshot_user
 from app.services.prompts_seed import seed_default_prompts
 from app.services.req_monitor.pipeline import recover_monitor_deliveries
@@ -73,6 +75,7 @@ def create_app() -> FastAPI:
     init_db()
     with Session(get_engine()) as session:
         seed_default_prompts(session)
+        apply_dsh_settings(session)
     recover_generation_jobs()
     recover_monitor_deliveries()
 
@@ -125,7 +128,6 @@ def create_app() -> FastAPI:
         path = request.url.path
         if path.startswith("/api"):
             unsafe = request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"}
-            # Stateless double-submit CSRF check: when a client opts into
             auth_header = request.headers.get("authorization") or ""
             bearer_token: str | None = None
             if auth_header.lower().startswith("bearer "):
@@ -199,6 +201,12 @@ def create_app() -> FastAPI:
                             return JSONResponse(
                                 {"detail": "Invalid or expired service token"}, status_code=401
                             )
+                        # Service identities have no user account or private Agent sessions.
+                        if "req_monitor" not in service_identity.scopes or not any(
+                            path == prefix or path.startswith(prefix + "/")
+                            for prefix in ("/api/versions", "/api/requirements", "/api/req-monitor")
+                        ):
+                            return JSONResponse({"detail": "Service token scope denied"}, status_code=403)
                         request.state.service_token = service_identity
                         request.state.user = AuthIdentity(
                             id=0,
@@ -314,6 +322,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_sources_router)
     app.include_router(users_router)
     app.include_router(dashboard_router)
+    app.include_router(dsh_settings_router)
     # Agent plane (line A).  Registered last so its /api/agent prefix can never
     # shadow an existing route, and before the SPA catch-all mount.
     app.include_router(agent_chat_router)

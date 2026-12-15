@@ -5,7 +5,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { listModels, MODELS_UPDATED_EVENT, type ModelConfig } from '../api/models'
 import { listPrompts, type PromptTemplate } from '../api/prompts'
 import { createTask, generateTask, optimizeRequirement } from '../api/tasks'
-import { listCases, type TestCaseItem } from '../api/cases'
 import { importRequirementDoc, listRequirements, type RequirementItem } from '../api/requirements'
 import { listVersions, type VersionItem } from '../api/versions'
 import { useProjectStore } from '../projectStore'
@@ -22,20 +21,34 @@ const router = useRouter()
 const projects = useProjectStore()
 const submitting = ref(false)
 const optimizing = ref(false)
-const loadingReferences = ref(false)
 const models = ref<ModelConfig[]>([])
 const prompts = ref<PromptTemplate[]>([])
 const requirements = ref<RequirementItem[]>([])
 const versions = ref<VersionItem[]>([])
-const referenceCases = ref<TestCaseItem[]>([])
-const selectedReferenceIds = ref<number[]>([])
-const referenceSearch = ref('')
-const referenceTab = ref('library')
-const questions = ref<string[]>([])
-const showQuestions = ref(false)
+type RequirementVersion = { title: string; description: string }
+const analysisDraft = ref<{
+  original: RequirementVersion
+  optimized: RequirementVersion
+  questions: Array<{ text: string; answer: string }>
+} | null>(null)
+const analysisDialogVisible = ref(false)
+const analysisInput = ref<RequirementVersion | null>(null)
 const knowledgeSourceCount = computed(() => projects.current.value?.knowledge_source_count ?? 0)
+const knowledgeSources = computed(() => projects.current.value?.knowledge_sources ?? [])
+
+function formatKnowledgeSourceName(item: { name: string; external_project_name?: string | null }) {
+  const name = item.name?.trim() || '外部知识库'
+  const extName = item.external_project_name?.trim()
+  if (extName && extName !== name) {
+    return `${name}（${extName}）`
+  }
+  return extName || name
+}
 
 type GenerationGranularity = 'compact' | 'standard' | 'detailed'
+type StrategyPreset = 'functional' | 'non_functional'
+
+const WORKBENCH_STRATEGY_STORAGE_KEY = 'casegen:workbench-strategy'
 
 const granularityOptions: Array<{
   value: GenerationGranularity
@@ -50,7 +63,7 @@ const granularityOptions: Array<{
     value: 'compact',
     label: '精简',
     badge: '[ 3-5 / TP ]',
-    amount: '拆 3–5 个测试点 · 每点 1 条用例',
+    amount: '拆 3–5 个测试点 · 每点 1 个场景',
     coverage: '只展开最高优先级流程和阻断性异常',
     suitable: '适合快速评审、需求早期',
   },
@@ -58,7 +71,7 @@ const granularityOptions: Array<{
     value: 'standard',
     label: '标准',
     badge: '[ 5-8 / TP ]',
-    amount: '拆 5–8 个测试点 · 每点 2–3 条用例',
+    amount: '拆 5–8 个测试点 · 每点 2–3 个场景',
     coverage: '主要流程、常见异常和关键边界',
     suitable: '适合日常需求、常规回归',
     recommended: true,
@@ -67,26 +80,151 @@ const granularityOptions: Array<{
     value: 'detailed',
     label: '全面',
     badge: '[ 8-12+ / TP ]',
-    amount: '拆 8–12+ 个测试点 · 每点 3–5 条用例',
+    amount: '拆 8–12+ 个测试点 · 每点 3–5 个场景',
     coverage: '状态组合、异常链路和深层边界',
     suitable: '适合核心链路、高风险发布',
   },
 ]
 
-const dimensionOptions: Array<[string, string]> = [
+const functionalDimensionOptions: Array<[string, string]> = [
   ['positive', '正向'], ['negative', '反向'], ['boundary', '边界'],
+]
+const nonFunctionalDimensionOptions: Array<[string, string]> = [
   ['permission', '权限'], ['security', '安全'], ['compatibility', '兼容性'],
-  ['performance', '性能'], ['recovery', '恢复'], ['usability', '可用性'],
+  ['performance', '性能'], ['capacity', '容量'], ['reliability', '可靠性'],
+  ['disaster_recovery', '灾备'], ['recovery', '恢复'], ['usability', '可用性'],
+]
+const dimensionOptions: Array<[string, string]> = [
+  ...functionalDimensionOptions,
+  ...nonFunctionalDimensionOptions,
 ]
 const dimensionLabelMap = new Map(dimensionOptions)
+const validDimensionSet = new Set(dimensionOptions.map(([key]) => key))
+
+const strategyPresetOptions: Array<{
+  value: StrategyPreset
+  label: string
+  badge: string
+  summary: string
+  defaultDimensions: string[]
+}> = [
+  {
+    value: 'functional',
+    label: '功能测试',
+    badge: '[ FUNC ]',
+    summary: '默认正向、反向、边界与功能生成 Prompt',
+    defaultDimensions: functionalDimensionOptions.map(([key]) => key),
+  },
+  {
+    value: 'non_functional',
+    label: '非功能测试',
+    badge: '[ NFR ]',
+    summary: '默认性能、容量、可靠性、灾备、恢复、可用性与非功能 Prompt',
+    defaultDimensions: [
+      'performance',
+      'capacity',
+      'reliability',
+      'disaster_recovery',
+      'recovery',
+      'usability',
+    ],
+  },
+]
+
+interface StoredWorkbenchStrategy {
+  preset?: StrategyPreset
+  generation_granularity?: GenerationGranularity
+  test_dimensions?: string[]
+  prompt_template_id?: number | null
+  auto_review?: boolean
+  preset_prompts?: Partial<Record<StrategyPreset, number | null>>
+}
+
+function getStrategyPresetOption(preset: StrategyPreset) {
+  return strategyPresetOptions.find((item) => item.value === preset) || strategyPresetOptions[0]
+}
+
+function isSystemPrompt(row: PromptTemplate) {
+  return row.visibility === 'system' || !row.visibility
+}
+
+function isNfrPrompt(row: PromptTemplate) {
+  return row.category === 'non_functional'
+}
+
+function promptMatchesPreset(row: PromptTemplate, preset: StrategyPreset) {
+  return preset === 'non_functional' ? isNfrPrompt(row) : !isNfrPrompt(row)
+}
+
+function resolveDefaultPromptForPreset(preset: StrategyPreset, list: PromptTemplate[]): PromptTemplate | null {
+  if (!list.length) return null
+  if (preset === 'non_functional') {
+    return (
+      list.find((row) => isNfrPrompt(row) && (row.name === '非功能测试场景生成' || row.name === 'default_generate_nfr') && isSystemPrompt(row))
+      ?? list.find((row) => isNfrPrompt(row) && isSystemPrompt(row))
+      ?? list.find((row) => isNfrPrompt(row))
+      ?? resolveDefaultPromptForPreset('functional', list)
+    )
+  }
+  return (
+    list.find((row) => !isNfrPrompt(row) && (row.name === '功能测试场景生成' || row.name === 'default_generate') && isSystemPrompt(row))
+    ?? list.find((row) => !isNfrPrompt(row) && isSystemPrompt(row))
+    ?? list.find((row) => !isNfrPrompt(row))
+    ?? list[0]
+    ?? null
+  )
+}
+
+function readStoredStrategy(): StoredWorkbenchStrategy | null {
+  try {
+    const raw = window.localStorage?.getItem(WORKBENCH_STRATEGY_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    return parsed as StoredWorkbenchStrategy
+  } catch {
+    return null
+  }
+}
+
+const storedStrategy = readStoredStrategy()
+const initialPreset: StrategyPreset =
+  storedStrategy?.preset === 'functional' || storedStrategy?.preset === 'non_functional'
+    ? storedStrategy.preset
+    : 'functional'
+const initialGranularity: GenerationGranularity =
+  storedStrategy?.generation_granularity === 'compact'
+  || storedStrategy?.generation_granularity === 'standard'
+  || storedStrategy?.generation_granularity === 'detailed'
+    ? storedStrategy.generation_granularity
+    : 'standard'
+const restoredDimensions = Array.isArray(storedStrategy?.test_dimensions)
+  ? storedStrategy.test_dimensions.filter((item): item is string => typeof item === 'string' && validDimensionSet.has(item))
+  : []
+const initialDimensions = restoredDimensions.length > 0
+  ? Array.from(new Set(restoredDimensions))
+  : [...getStrategyPresetOption(initialPreset).defaultDimensions]
+
+const strategyPreset = ref<StrategyPreset>(initialPreset)
+const presetPrompts = reactive<Partial<Record<StrategyPreset, number | null>>>({
+  functional: typeof storedStrategy?.preset_prompts?.functional === 'number'
+    ? storedStrategy.preset_prompts.functional
+    : undefined,
+  non_functional: typeof storedStrategy?.preset_prompts?.non_functional === 'number'
+    ? storedStrategy.preset_prompts.non_functional
+    : undefined,
+})
+let strategyHydrated = false
+let userInteractedStrategy = false
+
 const form = reactive({
   title: '', description: '', focusText: '', model_id: null as number | null,
-  prompt_template_id: null as number | null, auto_review: false,
+  prompt_template_id: null as number | null, auto_review: Boolean(storedStrategy?.auto_review),
   requirement_id: null as number | null,
   version_id: null as number | null,
   requirement_type: 'feature' as RequirementType,
-  generation_granularity: 'standard' as GenerationGranularity,
-  test_dimensions: ['positive', 'negative', 'boundary'] as string[], reference_text: '',
+  generation_granularity: initialGranularity,
+  test_dimensions: initialDimensions,
   source_filename: null as string | null,
 })
 const selectedRequirementObj = computed(
@@ -97,30 +235,124 @@ const docDragOver = ref(false)
 const docFileInput = ref<HTMLInputElement | null>(null)
 const importedAutoTitle = ref<string | null>(null)
 const MAX_IMPORT_CHARS = 20000
-const selectedCases = computed(() => referenceCases.value.filter((row) => selectedReferenceIds.value.includes(row.id)))
-const referenceChars = computed(() => selectedCases.value.reduce((n, row) => n + row.content_md.length, 0) + form.reference_text.length)
+const selectedPresetOption = computed(() => getStrategyPresetOption(strategyPreset.value))
 const selectedGranularity = computed(() => granularityOptions.find((item) => item.value === form.generation_granularity) || granularityOptions[1])
 const dimensionSummary = computed(() => form.test_dimensions.map((value) => dimensionLabelMap.get(value) || value).join('、') || '未选择')
+const currentPresetDefaultPrompt = computed(() => resolveDefaultPromptForPreset(strategyPreset.value, prompts.value))
+const selectedPromptRow = computed(() => prompts.value.find((row) => row.id === form.prompt_template_id) ?? null)
+const mismatchedRecommendedPrompt = computed(() => {
+  const current = selectedPromptRow.value
+  const recommended = currentPresetDefaultPrompt.value
+  if (!current || !recommended || current.id === recommended.id) return null
+  if (promptMatchesPreset(current, strategyPreset.value)) return null
+  if (!promptMatchesPreset(recommended, strategyPreset.value)) return null
+  return recommended
+})
+const isPresetCustomized = computed(() => {
+  const defaultDims = selectedPresetOption.value.defaultDimensions
+  const dimsChanged =
+    form.test_dimensions.length !== defaultDims.length
+    || defaultDims.some((dim) => !form.test_dimensions.includes(dim))
+  if (dimsChanged) return true
+  const defaultPromptId = currentPresetDefaultPrompt.value?.id ?? null
+  if (prompts.value.length > 0 && form.prompt_template_id !== defaultPromptId) return true
+  return false
+})
 const promptGroups = computed(() => {
+  const sortByPresetMatch = (items: PromptTemplate[]) => [
+    ...items.filter((row) => promptMatchesPreset(row, strategyPreset.value)),
+    ...items.filter((row) => !promptMatchesPreset(row, strategyPreset.value)),
+  ]
   const groups: Array<{ key: string; label: string; items: PromptTemplate[] }> = [
     {
       key: 'system',
       label: '系统预置',
-      items: prompts.value.filter((row) => row.visibility === 'system' || !row.visibility),
+      items: sortByPresetMatch(prompts.value.filter((row) => isSystemPrompt(row))),
     },
     {
       key: 'private',
       label: '我的模板',
-      items: prompts.value.filter((row) => row.visibility === 'private'),
+      items: sortByPresetMatch(prompts.value.filter((row) => row.visibility === 'private')),
     },
     {
       key: 'shared',
       label: '团队共享',
-      items: prompts.value.filter((row) => row.visibility === 'shared'),
+      items: sortByPresetMatch(prompts.value.filter((row) => row.visibility === 'shared')),
     },
   ]
   return groups.filter((group) => group.items.length > 0)
 })
+
+function persistWorkbenchStrategy() {
+  if (!strategyHydrated) return
+  try {
+    const payload: StoredWorkbenchStrategy = {
+      preset: strategyPreset.value,
+      generation_granularity: form.generation_granularity,
+      test_dimensions: [...form.test_dimensions],
+      prompt_template_id: form.prompt_template_id,
+      auto_review: form.auto_review,
+      preset_prompts: {
+        functional: presetPrompts.functional ?? null,
+        non_functional: presetPrompts.non_functional ?? null,
+      },
+    }
+    window.localStorage?.setItem(WORKBENCH_STRATEGY_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // 忽略存储配额或隐私模式异常
+  }
+}
+
+function selectStrategyPreset(preset: StrategyPreset) {
+  if (strategyPreset.value === preset) return
+  userInteractedStrategy = true
+  strategyPreset.value = preset
+  form.test_dimensions = [...getStrategyPresetOption(preset).defaultDimensions]
+  const rememberedPromptId = presetPrompts[preset]
+  const validRemembered =
+    typeof rememberedPromptId === 'number'
+    && prompts.value.some((row) => row.id === rememberedPromptId)
+  if (validRemembered) {
+    form.prompt_template_id = rememberedPromptId
+  } else {
+    form.prompt_template_id = resolveDefaultPromptForPreset(preset, prompts.value)?.id ?? null
+  }
+}
+
+function resetCurrentPresetDefaults() {
+  userInteractedStrategy = true
+  form.test_dimensions = [...selectedPresetOption.value.defaultDimensions]
+  const defaultPromptId = currentPresetDefaultPrompt.value?.id ?? null
+  form.prompt_template_id = defaultPromptId
+  presetPrompts[strategyPreset.value] = defaultPromptId
+}
+
+function onPromptTemplateChange(value: number | null | undefined) {
+  userInteractedStrategy = true
+  presetPrompts[strategyPreset.value] = typeof value === 'number' ? value : null
+}
+
+function applyRecommendedPrompt() {
+  const target = mismatchedRecommendedPrompt.value
+  if (!target) return
+  userInteractedStrategy = true
+  form.prompt_template_id = target.id
+  presetPrompts[strategyPreset.value] = target.id
+}
+
+watch(
+  [
+    strategyPreset,
+    () => form.generation_granularity,
+    () => form.test_dimensions,
+    () => form.prompt_template_id,
+    () => form.auto_review,
+  ],
+  () => {
+    persistWorkbenchStrategy()
+  },
+  { deep: true },
+)
 
 function formatPromptOptionLabel(row: PromptTemplate) {
   const base = `${row.name} (v${row.version})`
@@ -131,14 +363,6 @@ function formatPromptOptionLabel(row: PromptTemplate) {
 }
 
 function tags(text: string) { return text.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean).slice(0, 30) }
-
-async function searchReferences() {
-  loadingReferences.value = true
-  try {
-    referenceCases.value = await listCases({ keyword: referenceSearch.value, status: 'active' })
-  } catch (e) { ElMessage.error(`加载参考用例失败：${(e as Error).message}`) }
-  finally { loadingReferences.value = false }
-}
 
 function parsePositiveQuery(name: string): number | null {
   const raw = Array.isArray(route.query[name]) ? route.query[name][0] : route.query[name]
@@ -166,19 +390,39 @@ async function loadOptions() {
       listPrompts('generate'),
       listRequirements().catch(() => [] as RequirementItem[]),
       listVersions({ include_archived: false }).catch(() => [] as VersionItem[]),
+      projects.refresh().catch(() => undefined),
     ])
     models.value = modelsRows
     prompts.value = promptRows.filter((row) => row.is_active)
     form.model_id = modelsRows.find((row) => row.is_default)?.id ?? null
-    const defaultPrompt =
-      prompts.value.find((row) => row.visibility === 'system' || !row.visibility) ??
-      prompts.value[0] ??
-      null
-    form.prompt_template_id = defaultPrompt?.id ?? null
+
+    const validPromptIds = new Set(prompts.value.map((row) => row.id))
+    for (const key of ['functional', 'non_functional'] as const) {
+      const remembered = presetPrompts[key]
+      if (typeof remembered === 'number' && !validPromptIds.has(remembered)) {
+        presetPrompts[key] = null
+      }
+    }
+
+    const storedPromptId = storedStrategy?.prompt_template_id
+    if (!userInteractedStrategy && typeof storedPromptId === 'number' && validPromptIds.has(storedPromptId)) {
+      form.prompt_template_id = storedPromptId
+      if (presetPrompts[strategyPreset.value] == null) {
+        presetPrompts[strategyPreset.value] = storedPromptId
+      }
+    } else if (!userInteractedStrategy || form.prompt_template_id == null || !validPromptIds.has(form.prompt_template_id)) {
+      const rememberedForPreset = presetPrompts[strategyPreset.value]
+      if (typeof rememberedForPreset === 'number' && validPromptIds.has(rememberedForPreset)) {
+        form.prompt_template_id = rememberedForPreset
+      } else {
+        form.prompt_template_id = resolveDefaultPromptForPreset(strategyPreset.value, prompts.value)?.id ?? null
+      }
+    }
+    strategyHydrated = true
+    persistWorkbenchStrategy()
     requirements.value = reqRows
     versions.value = verRows
     applyRouteQueryPrefill()
-    await searchReferences()
   } catch (e) { ElMessage.error(`加载选项失败：${(e as Error).message}`) }
 }
 
@@ -262,19 +506,51 @@ function clearImportedDoc() {
 
 async function optimize() {
   if (!form.title.trim() || !form.description.trim()) return ElMessage.warning('请先填写标题和需求描述')
+  if (optimizing.value) return
+  const original = { title: form.title, description: form.description }
   optimizing.value = true
   try {
-    const result = await optimizeRequirement({ title: form.title, description: form.description, focus_tags: tags(form.focusText), model_id: form.model_id })
-    form.title = result.title; form.description = result.description; questions.value = result.questions; showQuestions.value = true
-    ElMessage.success('已返回可编辑的需求优化建议')
+    const result = await optimizeRequirement({ ...original, focus_tags: tags(form.focusText), model_id: form.model_id })
+    analysisInput.value = original
+    analysisDraft.value = {
+      original: { ...original },
+      optimized: { title: result.title, description: result.description },
+      questions: result.questions.map((text) => ({ text, answer: '' })),
+    }
+    analysisDialogVisible.value = true
   } catch (e) { ElMessage.error(`需求优化失败：${(e as Error).message}`) }
   finally { optimizing.value = false }
+}
+
+const analysisVersions = [
+  { key: 'original', label: '原始需求', hint: '分析前的输入快照，可继续编辑。' },
+  { key: 'optimized', label: '优化后需求', hint: '请核对业务含义，按需修改后采用。' },
+] as const
+
+const analysisInputChanged = computed(() => analysisInput.value && (
+  form.title !== analysisInput.value.title || form.description !== analysisInput.value.description
+))
+
+function canAdopt(version: RequirementVersion) {
+  return Boolean(version.title.trim() && version.description.trim()) && version.title.length <= 200 && version.description.length <= MAX_IMPORT_CHARS
+}
+
+function adoptAnalysis(key: 'original' | 'optimized') {
+  const version = analysisDraft.value?.[key]
+  if (!version || !canAdopt(version)) return
+  form.title = version.title
+  form.description = version.description
+  analysisDialogVisible.value = false
+  ElMessage.success(key === 'original' ? '已采用原版，可继续编辑需求' : '已采用优化版，可继续编辑需求')
+}
+
+function goBackToTasks() {
+  router.push({ path: '/tasks', query: { ...route.query } })
 }
 
 async function submit() {
   if (!form.title.trim() || !form.description.trim()) return ElMessage.warning('请填写标题和需求描述')
   if (!form.test_dimensions.length) return ElMessage.warning('至少选择一个测试维度')
-  if (referenceChars.value > 30000) return ElMessage.warning('参考用例快照总长度不能超过 30000 字符')
   submitting.value = true
   try {
     const task = await createTask({
@@ -285,10 +561,10 @@ async function submit() {
       requirement_type: form.requirement_id ? undefined : form.requirement_type,
       focus_tags: tags(form.focusText), model_id: form.model_id, prompt_template_id: form.prompt_template_id,
       auto_review: form.auto_review, wiki_space_id: projects.defaultWikiSpaceId.value ?? undefined, generation_granularity: form.generation_granularity,
-      test_dimensions: form.test_dimensions, reference_case_ids: selectedReferenceIds.value, reference_text: form.reference_text.trim(),
+      test_dimensions: form.test_dimensions,
     })
     await generateTask(task.id, { auto_review: form.auto_review }).catch((e) => ElMessage.warning(`启动生成失败：${(e as Error).message}`))
-    await router.push(`/tasks/${task.id}`)
+    await router.push({ path: `/tasks/${task.id}`, query: { ...route.query } })
   } catch (e) { ElMessage.error(`创建任务失败：${(e as Error).message}`) }
   finally { submitting.value = false }
 }
@@ -329,7 +605,9 @@ onUnmounted(() => {
 
 <template>
   <div class="page workbench-page">
-    <div class="page-header"><div><h1 class="page-title">测试设计工作台</h1><p class="page-subtitle">需求 → 策略 → 参考用例 → 证据与测试点 → 完整用例</p></div><el-button @click="router.push('/tasks')">查看任务</el-button></div>
+    <div class="back">
+      <el-button link type="primary" @click="goBackToTasks">← 返回场景生成</el-button>
+    </div>
     <div class="step-rail">
       <div class="step-item active">
         <div class="step-index">01 // 需求输入与优化</div>
@@ -340,161 +618,207 @@ onUnmounted(() => {
         <small class="step-desc">检索确认后的结构化检查点</small>
       </div>
       <div class="step-item">
-        <div class="step-index">03 // 用例矩阵与覆盖</div>
+        <div class="step-index">03 // 测试场景矩阵与覆盖</div>
         <small class="step-desc">生成、评审、终版和追溯</small>
       </div>
     </div>
-    <el-row :gutter="16">
-      <el-col :xs="24" :lg="15">
-        <el-card shadow="never" class="block"><template #header>需求输入与优化</template>
-          <el-form label-position="top" @submit.prevent>
-            <el-form-item label="已有需求">
-              <div class="requirement-field">
-                <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选（可按需求单号或标题搜索）" @change="selectRequirement">
-                  <el-option
-                    v-for="row in requirements"
-                    :key="row.id"
-                    :label="`${row.external_key ? `${row.external_key} · ` : ''}#${row.id} · ${row.title}`"
-                    :value="row.id"
-                  />
-                </el-select>
-                <div v-if="selectedRequirementObj" class="selected-req-badges">
-                  <el-tag
-                    v-if="selectedRequirementObj.external_key"
-                    type="primary"
-                    size="small"
-                    effect="light"
-                    class="font-mono"
-                  >
-                    需求单号：{{ selectedRequirementObj.external_key }}
-                  </el-tag>
-                  <el-tag v-else size="small" effect="plain" class="font-mono">
-                    需求编号：#{{ selectedRequirementObj.id }}
-                  </el-tag>
-                  <el-tag :type="requirementTypeTagType(selectedRequirementObj.requirement_type)" size="small" effect="light">
-                    {{ requirementTypeLabel(selectedRequirementObj.requirement_type) }}
-                  </el-tag>
-                  <el-tag v-if="selectedRequirementObj.version_name" size="small" effect="plain">
-                    版本：{{ selectedRequirementObj.version_name }}
-                  </el-tag>
-                  <el-button
-                    link
-                    type="primary"
-                    size="small"
-                    @click="router.push({ path: `/requirements/${selectedRequirementObj.id}`, query: route.query.project_id ? { project_id: String(route.query.project_id) } : {} })"
-                  >
-                    查看需求详情 →
-                  </el-button>
-                </div>
-                <el-alert
-                  v-if="form.requirement_id"
-                  class="requirement-overwrite-alert"
-                  type="warning"
-                  :closable="false"
-                  show-icon
-                  title="选择已有需求会覆盖已生成用例"
-                  description="终版时会按 case_key 更新该需求下已存在的用例，并记录操作日志。"
+    <div class="workbench-grid">
+      <el-card shadow="never" class="block requirement-card"><template #header>需求输入与优化</template>
+        <el-form class="requirement-form" label-position="top" @submit.prevent>
+          <el-form-item label="已有需求">
+            <div class="requirement-field">
+              <el-select v-model="form.requirement_id" clearable filterable style="width:100%" placeholder="可选（可按需求单号或标题搜索）" @change="selectRequirement">
+                <el-option
+                  v-for="row in requirements"
+                  :key="row.id"
+                  :label="`${row.external_key ? `${row.external_key} · ` : ''}#${row.id} · ${row.title}`"
+                  :value="row.id"
                 />
-              </div>
-            </el-form-item>
-            <div v-if="!form.requirement_id" class="new-req-meta-row">
-              <el-form-item label="需求类型">
-                <el-radio-group v-model="form.requirement_type">
-                  <el-radio-button
-                    v-for="opt in REQUIREMENT_TYPE_OPTIONS"
-                    :key="opt.value"
-                    :value="opt.value"
-                  >
-                    {{ opt.label }}
-                  </el-radio-button>
-                </el-radio-group>
-              </el-form-item>
-              <el-form-item label="所属版本（可选）">
-                <el-select v-model="form.version_id" clearable filterable placeholder="可选：绑定交付版本" style="width: 100%">
-                  <el-option
-                    v-for="ver in versions"
-                    :key="ver.id"
-                    :label="`${ver.name}（${versionStatusLabel(ver.status)}）`"
-                    :value="ver.id"
-                  />
-                </el-select>
-              </el-form-item>
-            </div>
-            <el-form-item label="标题" required><el-input v-model="form.title" maxlength="200" show-word-limit /></el-form-item>
-            <el-form-item label="需求描述" required>
-              <div class="description-field">
-                <div class="description-toolbar">
-                  <span class="hint">支持 .md / .txt / .pdf / .docx，≤ 20MB</span>
-                  <el-button size="small" plain :loading="importingDoc" @click="pickImportFile">📄 从文档导入</el-button>
-                </div>
-                <div class="description-dropzone" :class="{ 'drag-over': docDragOver }" @dragover.prevent="docDragOver = true" @dragleave.prevent="docDragOver = false" @drop.prevent="onDropImport">
-                  <el-input v-model="form.description" type="textarea" :rows="8" maxlength="20000" show-word-limit />
-                  <div v-if="form.source_filename" class="source-file-row">
-                    <span class="hint">来源文件：{{ form.source_filename }}</span>
-                    <el-button link size="small" title="清除导入的文档及需求内容" @click="clearImportedDoc">清除</el-button>
-                  </div>
-                </div>
-              </div>
-              <input ref="docFileInput" class="import-file-input" type="file" accept=".md,.txt,.pdf,.docx" @change="onImportFileChange" />
-            </el-form-item>
-            <el-form-item label="关注标签"><el-input v-model="form.focusText" placeholder="多个标签用逗号或空格分隔" /></el-form-item>
-            <el-button type="primary" plain :loading="optimizing" @click="optimize">✦ 智能需求分析</el-button><span class="hint"> 返回结果可继续手动编辑，提交时才持久化。</span>
-          </el-form>
-          <el-alert v-if="showQuestions" class="questions" type="warning" :closable="false" title="待确认问题"><ul><li v-for="item in questions" :key="item">{{ item }}</li><li v-if="!questions.length">暂无</li></ul></el-alert>
-        </el-card>
-        <el-card shadow="never" class="block"><template #header>参考用例（可选）</template><p class="hint">仅参考格式、拆分粒度和表达风格，不作为业务事实。</p>
-          <el-tabs v-model="referenceTab"><el-tab-pane label="从用例库选择" name="library"><div class="reference-search"><el-input v-model="referenceSearch" placeholder="搜索用例" @keyup.enter="searchReferences" /><el-button :loading="loadingReferences" @click="searchReferences">搜索</el-button></div><el-checkbox-group v-model="selectedReferenceIds" class="reference-list"><el-checkbox v-for="row in referenceCases" :key="row.id" :value="row.id" class="reference-row"><span>{{ row.case_key }} · {{ row.title }}</span><small>{{ row.priority || 'P1' }} · {{ row.content_md.length }} 字符</small></el-checkbox></el-checkbox-group><el-empty v-if="!referenceCases.length && !loadingReferences" description="暂无可选用例" :image-size="50" /></el-tab-pane><el-tab-pane label="手动输入" name="manual"><el-input v-model="form.reference_text" type="textarea" :rows="8" maxlength="16000" show-word-limit /></el-tab-pane></el-tabs>
-          <div class="hint reference-total">已选 {{ selectedCases.length }} 条，快照 {{ referenceChars }} / 30000 字符</div>
-          <div class="tags"><el-tag v-for="row in selectedCases" :key="row.id" closable @close="selectedReferenceIds = selectedReferenceIds.filter((id) => id !== row.id)">{{ row.case_key }}</el-tag></div>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :lg="9">
-        <el-card shadow="never" class="block"><template #header>生成策略</template><el-form label-position="top">
-          <el-form-item label="生成粒度">
-            <div class="granularity-field">
-              <div class="granularity-options" role="group" aria-label="生成粒度">
-                <button
-                  v-for="item in granularityOptions"
-                  :key="item.value"
-                  type="button"
-                  class="granularity-card"
-                  :class="{ selected: form.generation_granularity === item.value }"
-                  :aria-pressed="form.generation_granularity === item.value"
-                  @click="form.generation_granularity = item.value"
+              </el-select>
+              <div v-if="selectedRequirementObj" class="selected-req-badges">
+                <el-tag
+                  v-if="selectedRequirementObj.external_key"
+                  type="primary"
+                  size="small"
+                  effect="light"
+                  class="font-mono"
                 >
-                  <div class="granularity-badge-row">
-                    <span class="granularity-pt-code">{{ item.badge }}</span>
-                    <span v-if="item.recommended" class="recommended-badge">推荐</span>
-                  </div>
-                  <div class="granularity-title-row">
-                    <strong>{{ item.label }}</strong>
-                  </div>
-                  <span class="granularity-amount">{{ item.amount }}</span>
-                  <span class="granularity-coverage">{{ item.coverage }}</span>
-                  <span class="granularity-suitable">{{ item.suitable }}</span>
-                </button>
+                  需求单号：{{ selectedRequirementObj.external_key }}
+                </el-tag>
+                <el-tag v-else size="small" effect="plain" class="font-mono">
+                  需求编号：#{{ selectedRequirementObj.id }}
+                </el-tag>
+                <el-tag :type="requirementTypeTagType(selectedRequirementObj.requirement_type)" size="small" effect="light">
+                  {{ requirementTypeLabel(selectedRequirementObj.requirement_type) }}
+                </el-tag>
+                <el-tag v-if="selectedRequirementObj.version_name" size="small" effect="plain">
+                  版本：{{ selectedRequirementObj.version_name }}
+                </el-tag>
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  @click="router.push({ path: `/requirements/${selectedRequirementObj.id}`, query: route.query.project_id ? { project_id: String(route.query.project_id) } : {} })"
+                >
+                  查看需求详情 →
+                </el-button>
               </div>
-              <p class="granularity-guidance" aria-live="polite">
-                当前选择：{{ selectedGranularity.label }}（{{ selectedGranularity.amount }}）。{{ selectedGranularity.coverage }}；{{ selectedGranularity.suitable }}。覆盖方向仍由下方测试维度决定。
-              </p>
+              <el-alert
+                v-if="form.requirement_id"
+                class="requirement-overwrite-alert"
+                type="warning"
+                :closable="false"
+                show-icon
+                title="选择已有需求会覆盖已生成场景"
+                description="终版时会按 case_key 更新该需求下已存在的测试场景，并记录操作日志。"
+              />
             </div>
           </el-form-item>
-          <el-form-item label="通用测试维度"><el-checkbox-group v-model="form.test_dimensions" class="dimensions"><el-checkbox v-for="item in dimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox></el-checkbox-group></el-form-item>
-          <el-form-item label="外部知识库">
-            <div v-if="knowledgeSourceCount > 0" class="knowledge-status-box knowledge-status-box--ready">
-              <span>当前项目已配置 <strong>{{ knowledgeSourceCount }}</strong> 个外部知识库，检索阶段将自动命中并注入引用。</span>
+          <div v-if="!form.requirement_id" class="new-req-meta-row">
+            <el-form-item label="需求类型">
+              <el-radio-group v-model="form.requirement_type">
+                <el-radio-button
+                  v-for="opt in REQUIREMENT_TYPE_OPTIONS"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="所属版本（可选）">
+              <el-select v-model="form.version_id" clearable filterable placeholder="可选：绑定交付版本" style="width: 100%">
+                <el-option
+                  v-for="ver in versions"
+                  :key="ver.id"
+                  :label="`${ver.name}（${versionStatusLabel(ver.status)}）`"
+                  :value="ver.id"
+                />
+              </el-select>
+            </el-form-item>
+          </div>
+          <el-form-item label="标题" required><el-input v-model="form.title" maxlength="200" show-word-limit /></el-form-item>
+          <el-form-item class="description-item" label="需求描述" required>
+            <div class="description-field">
+              <div class="description-toolbar">
+                <span class="hint">支持 .md / .txt / .pdf / .docx，≤ 20MB</span>
+                <el-button size="small" plain :loading="importingDoc" @click="pickImportFile">📄 从文档导入</el-button>
+              </div>
+              <div class="description-dropzone" :class="{ 'drag-over': docDragOver }" @dragover.prevent="docDragOver = true" @dragleave.prevent="docDragOver = false" @drop.prevent="onDropImport">
+                <el-input v-model="form.description" type="textarea" :rows="10" maxlength="20000" show-word-limit />
+                <div v-if="form.source_filename" class="source-file-row">
+                  <span class="hint">来源文件：{{ form.source_filename }}</span>
+                  <el-button link size="small" title="清除导入的文档及需求内容" @click="clearImportedDoc">清除</el-button>
+                </div>
+              </div>
             </div>
-            <el-alert
-              v-else
-              type="info"
-              :closable="false"
-              show-icon
-              title="当前项目尚未配置外部知识库，可联系管理员在项目管理中添加；仍可纯需求继续生成"
-            />
+            <input ref="docFileInput" class="import-file-input" type="file" accept=".md,.txt,.pdf,.docx" @change="onImportFileChange" />
           </el-form-item>
-          <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
-          <el-form-item label="生成 Prompt">
-            <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%">
+          <el-form-item label="关注标签"><el-input v-model="form.focusText" placeholder="多个标签用逗号或空格分隔" /></el-form-item>
+          <div class="optimize-actions">
+            <el-button type="primary" plain :loading="optimizing" @click="optimize">✦ 智能需求分析</el-button>
+            <el-button v-if="analysisDraft" link type="primary" :disabled="optimizing" @click="analysisDialogVisible = true">查看上次分析</el-button>
+            <span class="hint">对比并编辑建议，确认采用后再替换需求。</span>
+          </div>
+        </el-form>
+      </el-card>
+      <el-card shadow="never" class="block strategy-card"><template #header>
+        <div class="strategy-card-header">
+          <span>生成策略</span>
+          <el-button v-if="isPresetCustomized" link type="primary" size="small" @click="resetCurrentPresetDefaults">恢复{{ selectedPresetOption.label }}默认</el-button>
+        </div>
+      </template><el-form label-position="top">
+        <el-form-item label="测试类型预设">
+          <div class="preset-options" role="group" aria-label="测试类型预设">
+            <button
+              v-for="item in strategyPresetOptions"
+              :key="item.value"
+              type="button"
+              class="preset-card"
+              :class="{ selected: strategyPreset === item.value }"
+              :aria-pressed="strategyPreset === item.value"
+              @click="selectStrategyPreset(item.value)"
+            >
+              <div class="preset-card-top">
+                <strong>{{ item.label }}</strong>
+                <span class="preset-code">{{ item.badge }}</span>
+              </div>
+              <span class="preset-summary">{{ item.summary }}</span>
+            </button>
+          </div>
+        </el-form-item>
+        <el-form-item label="生成粒度">
+          <div class="granularity-field">
+            <div class="granularity-options" role="group" aria-label="生成粒度">
+              <button
+                v-for="item in granularityOptions"
+                :key="item.value"
+                type="button"
+                class="granularity-card"
+                :class="{ selected: form.generation_granularity === item.value }"
+                :aria-pressed="form.generation_granularity === item.value"
+                @click="form.generation_granularity = item.value"
+              >
+                <div class="granularity-badge-row">
+                  <span class="granularity-pt-code">{{ item.badge }}</span>
+                  <span v-if="item.recommended" class="recommended-badge">推荐</span>
+                </div>
+                <div class="granularity-title-row">
+                  <strong>{{ item.label }}</strong>
+                </div>
+                <span class="granularity-amount">{{ item.amount }}</span>
+                <span class="granularity-coverage">{{ item.coverage }}</span>
+              </button>
+            </div>
+            <p class="granularity-guidance" aria-live="polite">
+              {{ selectedGranularity.coverage }}；{{ selectedGranularity.suitable }}。
+            </p>
+          </div>
+        </el-form-item>
+        <el-form-item label="通用测试维度">
+          <el-checkbox-group v-model="form.test_dimensions" class="dimensions-grouped">
+            <div class="dimension-group">
+              <div class="dimension-group-label">功能维度</div>
+              <div class="dimensions">
+                <el-checkbox v-for="item in functionalDimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox>
+              </div>
+            </div>
+            <div class="dimension-group dimension-group--nfr">
+              <div class="dimension-group-label">非功能维度</div>
+              <div class="dimensions">
+                <el-checkbox v-for="item in nonFunctionalDimensionOptions" :key="item[0]" :value="item[0]">{{ item[1] }}</el-checkbox>
+              </div>
+            </div>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="外部知识库">
+          <div v-if="knowledgeSourceCount > 0" class="knowledge-status-box knowledge-status-box--ready">
+            <span>当前项目已配置 <strong>{{ knowledgeSourceCount }}</strong> 个外部知识库，检索阶段将自动命中并注入引用：</span>
+            <div v-if="knowledgeSources.length" class="knowledge-source-tags">
+              <el-tag
+                v-for="item in knowledgeSources"
+                :key="item.id"
+                size="small"
+                type="success"
+                effect="light"
+              >
+                {{ formatKnowledgeSourceName(item) }}
+              </el-tag>
+            </div>
+          </div>
+          <el-alert
+            v-else
+            type="info"
+            :closable="false"
+            show-icon
+            title="当前项目尚未配置外部知识库，可联系管理员在项目管理中添加；仍可纯需求继续生成"
+          />
+        </el-form-item>
+        <div class="strategy-model-fields">
+        <el-form-item label="模型"><el-select v-model="form.model_id" clearable style="width:100%"><el-option v-for="row in models" :key="row.id" :label="`${row.name} (${row.model_name})`" :value="row.id" /></el-select></el-form-item>
+        <el-form-item label="生成 Prompt">
+          <div class="prompt-select-wrap">
+            <el-select v-model="form.prompt_template_id" clearable placeholder="请选择生成提示词" style="width:100%" @change="onPromptTemplateChange">
               <el-option-group
                 v-for="group in promptGroups"
                 :key="group.key"
@@ -510,23 +834,106 @@ onUnmounted(() => {
                     <span class="prompt-option-name">
                       {{ row.name }} <small class="prompt-option-ver">v{{ row.version }}</small>
                     </span>
-                    <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
-                      @{{ row.owner_username }}
+                    <span class="prompt-option-meta">
+                      <span class="prompt-kind-tag" :class="isNfrPrompt(row) ? 'prompt-kind-tag--nfr' : 'prompt-kind-tag--func'">
+                        {{ isNfrPrompt(row) ? '非功能' : '功能' }}
+                      </span>
+                      <span v-if="row.visibility === 'shared' && row.owner_username" class="prompt-option-author">
+                        @{{ row.owner_username }}
+                      </span>
                     </span>
                   </div>
                 </el-option>
               </el-option-group>
             </el-select>
-          </el-form-item>
-          <el-form-item label="生成后自动评审"><el-switch v-model="form.auto_review" /></el-form-item>
-        </el-form></el-card>
-        <el-card shadow="never" class="block"><template #header>提交摘要</template><el-descriptions :column="1" border size="small"><el-descriptions-item label="粒度">{{ selectedGranularity.label }}</el-descriptions-item><el-descriptions-item label="维度">{{ dimensionSummary }}</el-descriptions-item><el-descriptions-item label="参考">{{ selectedCases.length }} 条库内 + {{ form.reference_text.trim() ? '手动输入' : '无手动输入' }}</el-descriptions-item><el-descriptions-item label="流程">检索确认 → 测试点确认 → 完整用例</el-descriptions-item></el-descriptions><el-button class="submit" type="primary" size="large" :loading="submitting" @click="submit">创建任务并启动检索流水线 →</el-button></el-card>
-      </el-col>
-    </el-row>
+            <div v-if="mismatchedRecommendedPrompt" class="prompt-mismatch-hint">
+              <span>当前模板偏向{{ strategyPreset === 'non_functional' ? '功能' : '非功能' }}场景</span>
+              <el-button link type="primary" size="small" @click="applyRecommendedPrompt">切换为 {{ mismatchedRecommendedPrompt.name }}</el-button>
+            </div>
+          </div>
+        </el-form-item>
+        </div>
+        <div class="auto-review-row">
+          <label for="auto-review">生成后自动评审</label>
+          <el-switch id="auto-review" v-model="form.auto_review" />
+        </div>
+      </el-form></el-card>
+    </div>
+    <div class="submit-bar">
+      <div class="submit-summary">
+        <div class="summary-selection">
+          <strong>提交摘要</strong>
+          <span>{{ selectedPresetOption.label }}</span>
+          <span>{{ selectedGranularity.label }}粒度</span>
+          <span>{{ dimensionSummary }}</span>
+        </div>
+        <p>检索确认 → 测试点确认 → 测试场景</p>
+      </div>
+      <el-button class="submit" type="primary" size="large" :loading="submitting" @click="submit">创建场景设计任务并启动检索 →</el-button>
+    </div>
+    <el-dialog
+      v-model="analysisDialogVisible"
+      title="智能需求分析 · 对比与确认"
+      width="min(1200px, 94vw)"
+      top="5vh"
+      class="requirement-analysis-dialog"
+      :close-on-click-modal="false"
+    >
+      <template v-if="analysisDraft">
+        <p class="analysis-intro">原版和优化版均可编辑。采用后将替换标题和需求描述，可继续编辑。</p>
+        <el-alert v-if="analysisInputChanged" class="analysis-change-alert" type="warning" :closable="false" show-icon title="页面需求已与本次分析前的输入不同，采用时将替换为下方选定版本，请先核对。" />
+        <div class="analysis-comparison">
+          <section v-for="version in analysisVersions" :key="version.key" class="analysis-version" :class="{ 'analysis-version--optimized': version.key === 'optimized' }" :aria-label="version.label">
+            <h3>{{ version.label }}</h3>
+            <p class="hint">{{ version.hint }}</p>
+            <el-form label-position="top" @submit.prevent>
+              <el-form-item label="标题" required>
+                <el-input v-model="analysisDraft[version.key].title" :aria-label="`${version.label}标题`" maxlength="200" show-word-limit />
+              </el-form-item>
+              <el-form-item label="需求描述" required>
+                <el-input v-model="analysisDraft[version.key].description" :aria-label="`${version.label}描述`" type="textarea" :rows="12" maxlength="20000" show-word-limit />
+              </el-form-item>
+            </el-form>
+            <p v-if="!canAdopt(analysisDraft[version.key])" class="analysis-validation" role="status">标题和需求描述不能为空，标题限 200 字，描述限 20000 字。</p>
+          </section>
+        </div>
+        <section class="analysis-questions" aria-label="待确认问题">
+          <h3>待确认问题 <span class="hint">{{ analysisDraft.questions.length }} 项</span></h3>
+          <p class="hint">问题与补充说明均可编辑。请将确认的信息补充到上方需采用的需求中；此处问答不会自动写入需求，未确认内容也不会被当作业务规则。</p>
+          <div v-for="(question, index) in analysisDraft.questions" :key="index" class="analysis-question">
+            <label :for="`analysis-question-${index}`">问题 {{ index + 1 }}</label>
+            <el-input :id="`analysis-question-${index}`" v-model="question.text" type="textarea" :rows="2" :aria-label="`待确认问题 ${index + 1}`" />
+            <el-input v-model="question.answer" type="textarea" :rows="2" :aria-label="`问题 ${index + 1} 的补充说明`" placeholder="填写已确认的信息或补充说明（可选）" />
+          </div>
+          <p v-if="!analysisDraft.questions.length" class="hint">本次分析没有提出待确认问题，仍请核对需求内容。</p>
+        </section>
+      </template>
+      <template #footer>
+        <div class="analysis-footer">
+          <span class="hint">关闭后可通过“查看上次分析”继续编辑；离开页面后不保留。</span>
+          <div class="analysis-footer-actions">
+            <el-button @click="analysisDialogVisible = false">取消</el-button>
+            <el-button :disabled="!analysisDraft || !canAdopt(analysisDraft.original)" @click="adoptAnalysis('original')">采用原版</el-button>
+            <el-button type="primary" :disabled="!analysisDraft || !canAdopt(analysisDraft.optimized)" @click="adoptAnalysis('optimized')">采用优化版</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.back {
+  margin-bottom: 14px;
+}
+
+.workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 16px;
+}
+
 .step-rail {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -554,7 +961,7 @@ onUnmounted(() => {
 }
 
 .step-item {
-  padding: 14px 16px;
+  padding: 10px 14px;
   border: 1px solid #e4e4e7;
   border-left: 3px solid #e4e4e7;
   border-radius: var(--cg-radius-sm);
@@ -592,8 +999,146 @@ small,
 }
 
 .block {
-  margin-bottom: 16px;
+  min-width: 0;
   border-radius: var(--cg-radius) !important;
+}
+
+.requirement-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.requirement-card :deep(.el-card__body) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.requirement-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.description-item {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.description-item :deep(.el-form-item__content) {
+  align-items: stretch;
+  flex: 1;
+}
+
+.optimize-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.strategy-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.strategy-card :deep(.el-form-item) {
+  margin-bottom: 16px;
+}
+
+.preset-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  appearance: none;
+  border: 1px solid #e4e4e7;
+  border-radius: var(--cg-radius-sm);
+  background: var(--cg-surface);
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.preset-card:hover {
+  border-color: #10b981;
+}
+
+.preset-card:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 2px;
+}
+
+.preset-card.selected {
+  border-color: #10b981;
+  background: #ecfdf5;
+  box-shadow: inset 0 0 0 1px #10b981, 0 1px 3px rgba(16, 185, 129, 0.08);
+}
+
+.preset-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preset-card-top strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--cg-text);
+}
+
+.preset-code {
+  font-family: var(--cg-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #71717a;
+  letter-spacing: 0.04em;
+}
+
+.preset-card.selected .preset-code {
+  color: #059669;
+}
+
+.preset-summary {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cg-text-muted);
+}
+
+.preset-card.selected .preset-summary {
+  color: #065f46;
+}
+
+.strategy-model-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.auto-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--cg-radius-sm);
+  background: var(--cg-surface-muted);
+  font-size: 14px;
+  color: var(--cg-text-secondary);
 }
 
 .requirement-field {
@@ -604,16 +1149,114 @@ small,
   margin-top: 8px;
 }
 
-.questions {
-  margin-top: 14px;
+.analysis-intro {
+  margin: 0 0 16px;
+  color: var(--cg-text-secondary);
 }
 
-.questions ul {
-  margin: 0;
-  padding-left: 18px;
+.analysis-change-alert {
+  margin-bottom: 16px;
+}
+
+.analysis-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.analysis-version {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--cg-border);
+  border-radius: var(--cg-radius-sm);
+}
+
+.analysis-version--optimized {
+  border-color: #a7f3d0;
+  background: #f0fdf9;
+}
+
+.analysis-version h3,
+.analysis-questions h3 {
+  margin: 0 0 8px;
+  color: var(--cg-text);
+  font-size: 15px;
+}
+
+.analysis-version > .hint {
+  margin: 0 0 16px;
+}
+
+.analysis-version :deep(.el-form-item:last-child) {
+  margin-bottom: 0;
+}
+
+.analysis-validation {
+  margin: 10px 0 0;
+  color: var(--el-color-danger);
+  font-size: 12px;
+}
+
+.analysis-questions {
+  margin-top: 20px;
+  padding: 16px;
+  border: 1px solid #fed7aa;
+  border-radius: var(--cg-radius-sm);
+  background: #fffbeb;
+}
+
+.analysis-questions > .hint {
+  line-height: 1.6;
+}
+
+.analysis-question {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.analysis-question label {
+  font-size: 13px;
+  color: var(--cg-text-secondary);
+}
+
+.analysis-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.analysis-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.analysis-footer-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+:global(.requirement-analysis-dialog .el-dialog__body) {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+@media (max-width: 800px) {
+  .analysis-comparison {
+    grid-template-columns: 1fr;
+  }
+}
+
+.analysis-questions h3 .hint {
+  margin-left: 8px;
 }
 
 .description-field {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   width: 100%;
 }
 
@@ -626,10 +1269,22 @@ small,
 }
 
 .description-dropzone {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   width: 100%;
   border: 1px dashed transparent;
   border-radius: var(--cg-radius-sm);
   transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.description-dropzone :deep(.el-textarea) {
+  flex: 1;
+}
+
+.description-dropzone :deep(.el-textarea__inner) {
+  height: 100%;
+  min-height: 220px;
 }
 
 .description-dropzone.drag-over {
@@ -649,57 +1304,6 @@ small,
   display: none;
 }
 
-.reference-search {
-  display: flex;
-  gap: 8px;
-}
-
-.reference-search .el-input {
-  flex: 1;
-}
-
-.reference-list {
-  display: grid;
-  gap: 10px;
-  max-height: 300px;
-  overflow: auto;
-  margin-top: 12px;
-}
-
-.reference-row {
-  height: auto;
-  padding: 10px 12px;
-  border: 1px solid var(--cg-border);
-  border-radius: var(--cg-radius-sm);
-  white-space: normal;
-}
-
-.reference-row :deep(.el-checkbox__label) {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  white-space: normal;
-}
-
-.reference-row :deep(.el-checkbox__label span) {
-  line-height: 1.5;
-}
-
-.reference-row :deep(.el-checkbox__label small) {
-  line-height: 1.4;
-}
-
-.reference-total {
-  margin-top: 10px;
-}
-
-.tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
 .granularity-field {
   width: 100%;
 }
@@ -714,8 +1318,8 @@ small,
 .granularity-card {
   display: flex;
   min-width: 0;
-  min-height: 198px;
-  padding: 14px;
+  min-height: 150px;
+  padding: 12px;
   flex-direction: column;
   appearance: none;
   border: 1px solid #e4e4e7;
@@ -788,18 +1392,11 @@ small,
   line-height: 1.5;
 }
 
-.granularity-coverage,
-.granularity-suitable {
+.granularity-coverage {
   margin-top: 8px;
   color: var(--el-text-color-regular);
   font-size: 12px;
   line-height: 1.55;
-}
-
-.granularity-suitable {
-  margin-top: auto;
-  padding-top: 10px;
-  color: var(--cg-text-muted);
 }
 
 .granularity-guidance {
@@ -809,9 +1406,40 @@ small,
   line-height: 1.6;
 }
 
+.dimensions-grouped {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.dimension-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dimension-group--nfr {
+  padding-top: 8px;
+  border-top: 1px dashed #e4e4e7;
+}
+
+.dimension-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cg-text-muted);
+  line-height: 1.3;
+}
+
 .dimensions {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+}
+
+.dimensions :deep(.el-checkbox) {
+  min-width: 0;
+  margin-right: 0;
 }
 
 .knowledge-status-box {
@@ -829,6 +1457,17 @@ small,
   border-color: rgba(16, 185, 129, 0.35);
   background: #ecfdf5;
   color: #065f46;
+}
+
+.knowledge-source-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.prompt-select-wrap {
+  width: 100%;
 }
 
 .prompt-option-row {
@@ -852,6 +1491,31 @@ small,
   color: var(--cg-text-muted);
 }
 
+.prompt-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.prompt-kind-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.prompt-kind-tag--func {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.prompt-kind-tag--nfr {
+  background: #fffbeb;
+  color: #b45309;
+}
+
 .prompt-option-author {
   flex-shrink: 0;
   font-family: var(--cg-font-mono);
@@ -859,29 +1523,122 @@ small,
   color: var(--cg-text-muted);
 }
 
-.submit {
-  width: 100%;
-  margin-top: 16px;
+.prompt-mismatch-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b45309;
 }
 
-@media (max-width: 900px) {
-  .step-rail {
+.submit-bar {
+  position: sticky;
+  z-index: 5;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 14px 20px;
+  border: 1px solid var(--cg-border);
+  border-radius: var(--cg-radius);
+  background: var(--cg-surface);
+  box-shadow: 0 -4px 16px rgba(24, 24, 27, 0.04);
+}
+
+.summary-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 13px;
+  color: var(--cg-text-secondary);
+}
+
+.summary-selection strong {
+  color: var(--cg-text);
+}
+
+.submit-summary p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--cg-text-muted);
+}
+
+.submit {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1200px) {
+  .workbench-grid {
     grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 640px) {
-  .granularity-options {
+  .step-rail {
     grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .step-desc {
+    display: none;
+  }
+
+  .step-item {
+    padding: 8px 12px;
+  }
+
+  .preset-options {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .strategy-model-fields {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .granularity-options {
+    gap: 6px;
   }
 
   .granularity-card {
     min-height: auto;
+    padding: 8px;
   }
 
-  .granularity-suitable {
-    margin-top: 8px;
-    padding-top: 0;
+  .granularity-pt-code,
+  .granularity-coverage,
+  .recommended-badge {
+    display: none;
+  }
+
+  .granularity-badge-row {
+    margin-bottom: 0;
+  }
+
+  .granularity-title-row {
+    font-size: 14px;
+  }
+
+  .granularity-amount {
+    font-size: 12px;
+  }
+
+  .submit-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .submit {
+    width: 100%;
   }
 }
 </style>

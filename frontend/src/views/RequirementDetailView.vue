@@ -285,7 +285,7 @@ function goBack() {
 function goGenerate() {
   if (!req.value || req.value.status === 'archived') return
   void router.push({
-    path: '/',
+    path: '/tasks/new',
     query: { ...baseProjectQuery(), requirement_id: String(req.value.id) },
   })
 }

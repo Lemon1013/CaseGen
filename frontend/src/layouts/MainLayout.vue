@@ -12,7 +12,6 @@ import {
   DataAnalysis,
   Connection,
   Flag,
-  List,
   ArrowDown,
   ArrowRight,
   UserFilled,
@@ -47,15 +46,20 @@ const projectQuery = computed(() => {
   return { project_id: String(project.id), ...(spaceId ? { space_id: String(spaceId) } : {}) }
 })
 
-const useCaseItems = [
-  { path: '/dashboard', label: '数据看板', icon: DataAnalysis, adminOnly: true },
+interface NavItem {
+  path: string
+  label: string
+  icon: typeof Tickets
+  adminOnly?: boolean
+}
+
+const useCaseItems: NavItem[] = [
   { path: '/req-monitor', label: '需求监控', icon: Monitor },
   { path: '/versions', label: '版本交付', icon: Flag },
   { path: '/requirements', label: '需求管理', icon: Document },
-  { path: '/', label: '用例生成', icon: Tickets },
-  { path: '/tasks', label: '生成任务', icon: List },
   { path: '/agent', label: 'Agent 对话', icon: ChatDotRound },
-  { path: '/cases', label: '用例管理', icon: Collection },
+  { path: '/tasks', label: '场景生成', icon: Tickets },
+  { path: '/cases', label: '场景管理', icon: Collection },
 ]
 
 const platformItems = [
@@ -71,7 +75,9 @@ const systemItems = [
   { path: '/agent-configs', label: 'Agent 配置', icon: SetUp, adminOnly: true },
   { path: '/prompts', label: '提示词管理', icon: EditPen },
   { path: '/models', label: '模型配置', icon: Cpu, adminOnly: true },
+  { path: '/dsh-settings', label: 'DSH 配置', icon: Connection, adminOnly: true },
   { path: '/users', label: '用户管理', icon: UserFilled, adminOnly: true },
+  { path: '/dashboard', label: '数据看板', icon: DataAnalysis, adminOnly: true },
 ]
 
 const platformPaths = [...platformItems.map((item) => item.path), '/platform-adapters']
@@ -96,7 +102,7 @@ function onUserCommand(command: unknown) {
   }
 }
 
-function visible<T extends { adminOnly?: boolean }>(items: T[]): T[] {
+function visible<T extends { path: string; adminOnly?: boolean }>(items: T[]): T[] {
   return auth.isAdmin ? items : items.filter((item) => !item.adminOnly)
 }
 
@@ -275,7 +281,7 @@ watch(
 
       <nav class="nav">
         <section class="nav-group">
-          <div class="nav-group-title">用例中心</div>
+          <div class="nav-group-title">场景设计</div>
           <router-link
             v-for="item in visibleUseCaseItems"
             :key="item.path"

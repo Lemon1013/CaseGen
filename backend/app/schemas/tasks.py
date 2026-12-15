@@ -64,6 +64,13 @@ class TaskCreate(BaseModel):
         return value
 
 
+class ReviseFromReviewBody(BaseModel):
+    review_id: Optional[int] = None
+    selected_issue_indices: Optional[list[int]] = None
+    selected_missing_indices: Optional[list[int]] = None
+    extra_instruction: str = ""
+
+
 class ReviewResultOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -106,6 +113,9 @@ class TaskOut(BaseModel):
     test_dimensions: List[str] = Field(default_factory=list)
     reference_case_count: int = 0
     test_point_count: int = 0
+    created_by_user_id: Optional[int] = None
+    created_by_username: Optional[str] = None
+    created_by_display_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -148,6 +158,7 @@ class TaskCitationOut(BaseModel):
     citation_type: str = "wiki"
     source_chunk_id: Optional[int] = None
     content_excerpt: str = ""
+    evidence_snippet: str = ""
     clause_ids: List[str] = Field(default_factory=list)
     anchor_clause: Optional[str] = None
     knowledge_source_id: Optional[int] = None
@@ -177,6 +188,7 @@ class RetrievalCheckpointOut(BaseModel):
     knowledge_status: str = "ready"
     knowledge_message: str = ""
     source_warnings: List[Dict[str, Any]] = Field(default_factory=list)
+    source_statuses: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class RetrievalCheckpointConfirm(BaseModel):
@@ -256,7 +268,7 @@ class TestPointConfirmRequest(TestPointEditRequest):
 
 
 class RequirementOptimizeRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=20000)
     focus_tags: List[str] = Field(default_factory=list, max_length=30)
     model_id: Optional[int] = Field(default=None, ge=1)
@@ -282,6 +294,9 @@ class DraftCaseItemOut(BaseModel):
     type: str = ""
     verification_goal: str = ""
     preconditions: str = ""
+    trigger_action: str = ""
+    expected_result: str = ""
+    citation_ids: List[str] = Field(default_factory=list)
     test_data: str = ""
     steps: List[DraftCaseStepOut] = Field(default_factory=list)
     pending_items: List[str] = Field(default_factory=list)
@@ -354,6 +369,9 @@ class TestCaseOut(BaseModel):
     source_task_id: Optional[int] = None
     source_draft_id: Optional[int] = None
     source_draft_version: Optional[int] = None
+    created_by_user_id: Optional[int] = None
+    created_by_username: Optional[str] = None
+    created_by_display_name: Optional[str] = None
     archived_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
@@ -400,6 +418,12 @@ class TestCaseCreate(BaseModel):
     content_md: Optional[str] = None
     content: Optional[str] = None
     priority: Literal["P0", "P1", "P2"] = "P1"
+
+
+class TestCaseSubmitterOut(BaseModel):
+    user_id: Optional[int] = None
+    username: str
+    display_name: Optional[str] = None
 
 
 class TaskEventOut(BaseModel):

@@ -1,0 +1,9 @@
+{
+  "name": "@local/dsh-casegen-review-preset",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { "./review-tool-restrict.mjs": "./review-tool-restrict.mjs" },
+  "files": ["cordis.patch.yml", "review-tool-restrict.mjs", "README.md"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
